@@ -27,6 +27,10 @@ const config = {
   nodeEnv: readEnv('NODE_ENV', 'development'),
   backendPort: readNumberEnv('BACKEND_PORT', 3001),
   frontendApiBaseUrl: readEnv('FRONTEND_API_BASE_URL', 'http://localhost:3001'),
+  corsAllowedOrigins: readEnv('CORS_ALLOWED_ORIGINS', '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
   contractStorageRoot,
   shopLogoStorageRoot: readEnv(
     'SHOP_LOGO_STORAGE_ROOT',

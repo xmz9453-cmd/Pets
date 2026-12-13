@@ -24,12 +24,14 @@ try {
         throw '帳號或密碼格式無效。'
     }
     $hostAddress = [string]$credentials.host
+    $sshPort = [int]$credentials.port
     $expectedFingerprint = [string]$credentials.fingerprint
     $projectRoot = [string]$credentials.projectRoot
     $backupDirectory = [string]$credentials.backupDirectory
     $stateFile = [string]$credentials.stateFile
     if ($credentials.hostId -cnotmatch '\A[a-z0-9-]{1,32}\z' -or
         $hostAddress -cnotmatch '\A[A-Za-z0-9.-]{1,253}\z' -or
+        $sshPort -lt 1 -or $sshPort -gt 65535 -or
         $expectedFingerprint -cnotmatch '\A[A-Za-z0-9+/]{43}\z' -or
         $projectRoot -cnotmatch '\A/[A-Za-z0-9._/-]+\z' -or
         $backupDirectory -cnotmatch '\A/[A-Za-z0-9._/-]+\z' -or
@@ -214,7 +216,7 @@ namespace PetsOperations
 
     $stage = 'AUTHENTICATION_SETUP'
     $authentication = New-Object Renci.SshNet.PasswordAuthenticationMethod($credentials.username, $credentials.password)
-    $connection = New-Object Renci.SshNet.ConnectionInfo($hostAddress, 22, $credentials.username, $authentication)
+    $connection = New-Object Renci.SshNet.ConnectionInfo($hostAddress, $sshPort, $credentials.username, $authentication)
     $connection.Timeout = [TimeSpan]::FromSeconds(15)
     $client = New-Object Renci.SshNet.SshClient($connection)
     $expected = $expectedFingerprint

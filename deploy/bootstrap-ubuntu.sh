@@ -4,27 +4,63 @@ umask 077
 
 BOOTSTRAP_USER="${PETS_BOOTSTRAP_USER:-zhe}"
 BOOTSTRAP_HOST_ID="${PETS_BOOTSTRAP_HOST_ID:-pets}"
-PROJECT_ROOT="/home/${BOOTSTRAP_USER}/pets"
-STATE_DIR="/home/${BOOTSTRAP_USER}/pets-deploy-state"
-BACKUP_DIR="/home/${BOOTSTRAP_USER}/pets-backups"
+OPERATIONS_USER="${PETS_OPERATIONS_USER:-${BOOTSTRAP_USER}}"
+PROJECT_ROOT="${PETS_PROJECT_ROOT:-/home/${BOOTSTRAP_USER}/pets}"
+STATE_DIR="${PETS_STATE_DIR:-/home/${BOOTSTRAP_USER}/pets-deploy-state}"
+BACKUP_DIR="${PETS_BACKUP_DIR:-/home/${BOOTSTRAP_USER}/pets-backups}"
 ENV_FILE="${PROJECT_ROOT}/.env"
 BOOTSTRAP_STATE="${STATE_DIR}/bootstrap.state"
 REPOSITORY_URL="https://github.com/xmz9453-cmd/Pets.git"
 MYSQL_SIGNING_KEY_FINGERPRINT="BCA43417C3B485DD128EC6D4B7B3B788A8D3785C"
+PUBLIC_PORT="${PETS_PUBLIC_PORT:-80}"
+BACKEND_PORT="${PETS_BACKEND_PORT:-3001}"
+FRONTEND_PORT="${PETS_FRONTEND_PORT:-3000}"
+ALLOWED_ORIGINS="${PETS_ALLOWED_ORIGINS:-http://175.183.34.91}"
 
 fail() {
   printf '[bootstrap ERROR] %s\n' "$1" >&2
   exit 1
 }
 
+valid_allowed_origins() {
+  local origin authority origin_port
+  local -a origins
+  [[ "${#ALLOWED_ORIGINS}" -le 9600 &&
+     "${ALLOWED_ORIGINS}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(,https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?)*$ ]] || return 1
+  IFS=',' read -r -a origins <<< "${ALLOWED_ORIGINS}"
+  [[ "${#origins[@]}" -le 32 ]] || return 1
+  for origin in "${origins[@]}"; do
+    authority="${origin#*://}"
+    if [[ "${authority}" == *:* ]]; then
+      origin_port="${authority##*:}"
+      [[ "${origin_port}" =~ ^[0-9]{1,5}$ ]] && (( 10#${origin_port} >= 1 && 10#${origin_port} <= 65535 )) || return 1
+    fi
+  done
+}
+
 if [[ "${EUID}" -ne 0 ]]; then
   fail "Run through sudo; no system changes were made."
 fi
 if [[ ! "${BOOTSTRAP_USER}" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,31}$ ]] ||
+   [[ ! "${OPERATIONS_USER}" =~ ^[A-Za-z_][A-Za-z0-9_-]{0,31}$ ]] ||
    [[ ! "${BOOTSTRAP_HOST_ID}" =~ ^[a-z0-9-]{1,32}$ ]]; then
-  fail "Bootstrap user or host profile is invalid."
+  fail "Bootstrap user, operations user, or host profile is invalid."
 fi
-[[ "${BOOTSTRAP_USER}" == "zhe" ]] || fail "The existing deployment scripts require the zhe service account."
+for port in "${PUBLIC_PORT}" "${BACKEND_PORT}" "${FRONTEND_PORT}"; do
+  [[ "${port}" =~ ^[0-9]{1,5}$ ]] && (( 10#${port} >= 1 && 10#${port} <= 65535 )) \
+    || fail "A Pets service port is invalid."
+done
+PUBLIC_PORT="$((10#${PUBLIC_PORT}))"
+BACKEND_PORT="$((10#${BACKEND_PORT}))"
+FRONTEND_PORT="$((10#${FRONTEND_PORT}))"
+[[ "${BACKEND_PORT}" != "${FRONTEND_PORT}" ]] || fail "Backend and Frontend ports must be different."
+valid_allowed_origins || fail "Allowed web origins are invalid."
+[[ "${PROJECT_ROOT}" =~ ^/home/${BOOTSTRAP_USER}/[A-Za-z0-9._/-]+$ &&
+   ! "${PROJECT_ROOT}" =~ /(\.\.?)(/|$) ]] || fail "The Pets project path must stay below the service account home."
+[[ "${STATE_DIR}" =~ ^/home/${BOOTSTRAP_USER}/[A-Za-z0-9._/-]+$ &&
+   ! "${STATE_DIR}" =~ /(\.\.?)(/|$) ]] || fail "The Pets state path must stay below the service account home."
+[[ "${BACKUP_DIR}" =~ ^/home/${BOOTSTRAP_USER}/[A-Za-z0-9._/-]+$ &&
+   ! "${BACKUP_DIR}" =~ /(\.\.?)(/|$) ]] || fail "The Pets backup path must stay below the service account home."
 for protected_path in "${PROJECT_ROOT}" "${PROJECT_ROOT}/.git" "${ENV_FILE}" \
   "${STATE_DIR}" "${BOOTSTRAP_STATE}" "${BOOTSTRAP_STATE}.clone-complete" \
   "${BOOTSTRAP_STATE}.seed-complete" "${BACKUP_DIR}" "/home/${BOOTSTRAP_USER}/pets-data" \
@@ -166,12 +202,26 @@ MYSQL_SERVER_VERSION="$(mysql --protocol=socket --batch --skip-column-names -e '
   || fail "Expected MySQL 8.4 LTS, found ${MYSQL_SERVER_VERSION}."
 
 SERVICE_SUDOERS_FILE="/etc/sudoers.d/pets-service-restart"
-SERVICE_SUDOERS_RULE="${BOOTSTRAP_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart pets-backend.service, /usr/bin/systemctl restart pets-frontend.service"
+SERVICE_SUDOERS_RULE="${OPERATIONS_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl start pets-backend.service, /usr/bin/systemctl start pets-frontend.service, /usr/bin/systemctl stop pets-backend.service, /usr/bin/systemctl stop pets-frontend.service, /usr/bin/systemctl restart pets-backend.service, /usr/bin/systemctl restart pets-frontend.service, /usr/local/sbin/pets-apply-runtime-settings"
+SERVICE_SUDOERS_OLD_RULE="${BOOTSTRAP_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart pets-backend.service, /usr/bin/systemctl restart pets-frontend.service"
+SERVICE_SUDOERS_PREVIOUS_RULE="${BOOTSTRAP_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl start pets-backend.service, /usr/bin/systemctl start pets-frontend.service, /usr/bin/systemctl stop pets-backend.service, /usr/bin/systemctl stop pets-frontend.service, /usr/bin/systemctl restart pets-backend.service, /usr/bin/systemctl restart pets-frontend.service"
 if [[ -e "${SERVICE_SUDOERS_FILE}" || -L "${SERVICE_SUDOERS_FILE}" ]]; then
   [[ -f "${SERVICE_SUDOERS_FILE}" && ! -L "${SERVICE_SUDOERS_FILE}" ]] \
     || fail "Pets service sudoers path is not a regular file; refusing to replace it."
-  cmp -s "${SERVICE_SUDOERS_FILE}" <(printf '%s\n' "${SERVICE_SUDOERS_RULE}") \
-    || fail "Pets service sudoers file has unexpected contents; refusing to replace it."
+  if ! cmp -s "${SERVICE_SUDOERS_FILE}" <(printf '%s\n' "${SERVICE_SUDOERS_RULE}"); then
+    { cmp -s "${SERVICE_SUDOERS_FILE}" <(printf '%s\n' "${SERVICE_SUDOERS_OLD_RULE}") ||
+      cmp -s "${SERVICE_SUDOERS_FILE}" <(printf '%s\n' "${SERVICE_SUDOERS_PREVIOUS_RULE}"); } \
+      || fail "Pets service sudoers file has unexpected contents; refusing to replace it."
+    sudoers_tmp="$(mktemp /etc/sudoers.d/pets-service-restart.XXXXXX)"
+    printf '%s\n' "${SERVICE_SUDOERS_RULE}" > "${sudoers_tmp}"
+    chown root:root "${sudoers_tmp}"
+    chmod 440 "${sudoers_tmp}"
+    if ! visudo -cf "${sudoers_tmp}" >/dev/null; then
+      rm -f -- "${sudoers_tmp}"
+      fail "Pets service sudoers rule did not pass visudo validation."
+    fi
+    mv -- "${sudoers_tmp}" "${SERVICE_SUDOERS_FILE}"
+  fi
   chown root:root "${SERVICE_SUDOERS_FILE}"
   chmod 440 "${SERVICE_SUDOERS_FILE}"
 else
@@ -185,6 +235,7 @@ else
   fi
   mv -- "${sudoers_tmp}" "${SERVICE_SUDOERS_FILE}"
 fi
+id "${OPERATIONS_USER}" >/dev/null 2>&1 || fail "The SSH operations account ${OPERATIONS_USER} does not exist."
 visudo -cf /etc/sudoers >/dev/null \
   || fail "The sudoers configuration did not pass validation."
 
@@ -201,6 +252,21 @@ elif [[ ! -f "${BOOTSTRAP_STATE}.clone-complete" ]]; then
   chown "${BOOTSTRAP_USER}:${BOOTSTRAP_USER}" "${BOOTSTRAP_STATE}.clone-complete"
   chmod 600 "${BOOTSTRAP_STATE}.clone-complete"
 fi
+install -o root -g root -m 755 "${PROJECT_ROOT}/deploy/pets-apply-runtime-settings.sh" /usr/local/sbin/pets-apply-runtime-settings
+if [[ -L /etc/pets || ( -e /etc/pets && ! -d /etc/pets ) ]] ||
+   [[ -L /etc/pets/runtime-settings || ( -e /etc/pets/runtime-settings && ! -f /etc/pets/runtime-settings ) ]]; then
+  fail "The Pets runtime settings path is unsafe; refusing to replace it."
+fi
+install -d -o root -g root -m 755 /etc/pets
+runtime_settings_tmp="$(mktemp /etc/pets/runtime-settings.XXXXXX)"
+cat > "${runtime_settings_tmp}" <<EOF
+BACKEND_PORT=${BACKEND_PORT}
+FRONTEND_API_BASE_URL=http://localhost:${BACKEND_PORT}
+CORS_ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
+EOF
+chown root:root "${runtime_settings_tmp}"
+chmod 600 "${runtime_settings_tmp}"
+mv -- "${runtime_settings_tmp}" /etc/pets/runtime-settings
 
 if [[ -f "${ENV_FILE}" ]]; then
   DB_PASSWORD="$(sed -n 's/^DB_PASSWORD=\([0-9a-f]\{64\}\)$/\1/p' "${ENV_FILE}" | head -n 1)"
@@ -224,9 +290,10 @@ DB_PORT=3306
 DB_NAME=psop_one
 DB_USER=psop_app
 DB_PASSWORD=${DB_PASSWORD}
-BACKEND_PORT=3001
-FRONTEND_API_BASE_URL=http://localhost:3001
+BACKEND_PORT=${BACKEND_PORT}
+FRONTEND_API_BASE_URL=http://localhost:${BACKEND_PORT}
 NEXT_PUBLIC_API_BASE_URL=
+CORS_ALLOWED_ORIGINS=${ALLOWED_ORIGINS}
 CONTRACT_STORAGE_ROOT=/home/${BOOTSTRAP_USER}/pets-data/contracts
 SHOP_LOGO_STORAGE_ROOT=/home/${BOOTSTRAP_USER}/pets-data/shop-logos
 PORTAL_BACKGROUND_STORAGE_ROOT=/home/${BOOTSTRAP_USER}/pets-data/portal-backgrounds
@@ -265,6 +332,7 @@ Group=${BOOTSTRAP_USER}
 WorkingDirectory=${PROJECT_ROOT}/backend
 Environment=NODE_ENV=production
 EnvironmentFile=${ENV_FILE}
+EnvironmentFile=-/etc/pets/runtime-settings
 ExecStart=/usr/bin/node src/server.js
 Restart=on-failure
 RestartSec=5
@@ -286,8 +354,8 @@ User=${BOOTSTRAP_USER}
 Group=${BOOTSTRAP_USER}
 WorkingDirectory=${PROJECT_ROOT}/frontend
 Environment=NODE_ENV=production
-Environment=PORT=3000
-ExecStart=/usr/bin/npm run start -- --hostname 127.0.0.1 --port 3000
+Environment=PORT=${FRONTEND_PORT}
+ExecStart=/usr/bin/npm run start -- --hostname 127.0.0.1 --port ${FRONTEND_PORT}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -324,6 +392,11 @@ server {
     }
 }
 EOF
+sed -i \
+  -e "s/listen 80/listen ${PUBLIC_PORT}/g" \
+  -e "s/127\\.0\\.0\\.1:3001/127.0.0.1:${BACKEND_PORT}/g" \
+  -e "s/127\\.0\\.0\\.1:3000/127.0.0.1:${FRONTEND_PORT}/g" \
+  /etc/nginx/sites-available/pets
 ln -sfn /etc/nginx/sites-available/pets /etc/nginx/sites-enabled/pets
 if [[ -L /etc/nginx/sites-enabled/default ]] &&
    [[ "$(readlink -f /etc/nginx/sites-enabled/default)" == "/etc/nginx/sites-available/default" ]]; then
@@ -360,10 +433,18 @@ fi
 unset OWNER_PASSWORD OWNER_PASSWORD_ENV PETS_BOOTSTRAP_OWNER_USERNAME
 
 printf '[bootstrap] Preparing deployment state and running the standard deployment checks...\n'
-sudo -u "${BOOTSTRAP_USER}" -H bash "${PROJECT_ROOT}/deploy/install.sh"
+sudo -u "${BOOTSTRAP_USER}" -H env BACKUP_DIR="${BACKUP_DIR}" STATE_DIR="${STATE_DIR}" \
+  bash "${PROJECT_ROOT}/deploy/install.sh"
 APP_COMMIT="$(git -C "${PROJECT_ROOT}" rev-parse --verify 'HEAD^{commit}')"
 [[ "${APP_COMMIT}" =~ ^[0-9a-f]{40}$ ]] || fail "Could not determine the checked-out application commit."
-sudo -u "${BOOTSTRAP_USER}" -H bash "${PROJECT_ROOT}/deploy/deploy.sh" "${APP_COMMIT}"
+sudo -u "${BOOTSTRAP_USER}" -H env \
+  BACKUP_DIR="${BACKUP_DIR}" \
+  STATE_DIR="${STATE_DIR}" \
+  PETS_DEPLOY_PUBLIC_PORT="${PUBLIC_PORT}" \
+  PETS_DEPLOY_BACKEND_PORT="${BACKEND_PORT}" \
+  PETS_DEPLOY_FRONTEND_PORT="${FRONTEND_PORT}" \
+  PETS_DEPLOY_ALLOWED_ORIGINS="${ALLOWED_ORIGINS}" \
+  bash "${PROJECT_ROOT}/deploy/deploy.sh" "${APP_COMMIT}"
 
 printf 'status=COMPLETE\nhost_profile=%s\napp_commit=%s\n' "${BOOTSTRAP_HOST_ID}" "${APP_COMMIT}" > "${BOOTSTRAP_STATE}"
 chown "${BOOTSTRAP_USER}:${BOOTSTRAP_USER}" "${BOOTSTRAP_STATE}"

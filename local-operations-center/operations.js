@@ -6,7 +6,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { DEFAULTS: DEFAULT_HOSTS, HostRegistry } = require('./hosts');
+const { DEFAULTS: DEFAULT_HOSTS, HostRegistry, fingerprintOf } = require('./hosts');
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_HOST_ID = 'mvp';
@@ -18,10 +18,13 @@ const PRODUCTION = Object.freeze({
   stateFile: DEFAULT_HOSTS[0].stateFile,
 });
 const SAFE_BACKUP_NAME = /^pets_backup_\d{8}_\d{6}\.tar\.gz$/;
-const MUTATING_ACTIONS = new Set(['backup', 'bootstrap', 'deploy', 'restore']);
+const MUTATING_ACTIONS = new Set(['backup', 'bootstrap', 'deploy', 'restore', 'service-control']);
 const OPERATION_OUTPUT_LIMIT = 80;
 const OUTPUT_LINE_LIMIT = 1200;
 const GIT_MUTATION_TIMEOUT = 120000;
+const RELEASE_TAG = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+const PETS_SERVICES = ['mysql.service', 'pets-backend.service', 'pets-frontend.service', 'nginx.service'];
+const MANAGED_PETS_SERVICES = ['pets-backend.service', 'pets-frontend.service'];
 const BLOCKED_REVIEW_PATH = /(^|[\\/])\.github([\\/]|$)/i;
 const SENSITIVE_REVIEW_PATH = /(^|[\\/])(?:\.env(?:\.|$)|[^\\/]*(?:\.pem|\.key|\.pfx|\.p12|\.cer|\.crt)$|id_(?:rsa|ed25519)|[^\\/]*(?:secret|credential|password)[^\\/]*$)/i;
 const REVIEWED_PASSWORD_DIAGNOSTIC = 'local-operations-center/ssh-password-status.ps1';
@@ -42,6 +45,10 @@ function safeText(value) {
 
 function quotePosix(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+function quotePowerShell(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
 }
 
 function parseDeploymentState(text) {
@@ -173,7 +180,7 @@ class OperationsManager {
     this.spawnImpl = spawnImpl;
     this.clock = clock;
     this.hostRegistry = hostRegistry || new HostRegistry({
-      scanHostKey: (host) => this.scanHostKey(host),
+      scanHostKey: (host, port) => this.scanHostKey(host, port),
     });
     this.token = randomBytes(32).toString('hex');
     this.operations = new Map();
@@ -254,6 +261,7 @@ class OperationsManager {
     const allFiles = this.parseChangedPaths(porcelain);
     return {
       branch: branch || 'detached HEAD', head: head.toLowerCase(),
+      root: this.root,
       files: allFiles.filter((entry) => !BLOCKED_REVIEW_PATH.test(entry.path) &&
         !(entry.originalPath && BLOCKED_REVIEW_PATH.test(entry.originalPath))),
       hasProtectedChanges: allFiles.some((entry) => BLOCKED_REVIEW_PATH.test(entry.path) ||
@@ -320,8 +328,7 @@ class OperationsManager {
     return { path: entry.path, protected: false, truncated: diff.length > 24000, diff: diff.slice(0, 24000) };
   }
 
-  async commitAll(expectedHead, expectedFiles, message, confirmation) {
-    if (confirmation !== 'COMMIT') throw new Error('提交確認文字不符，未執行提交。');
+  async commitAll(expectedHead, expectedFiles, message) {
     if (!/^[a-f0-9]{40}$/.test(expectedHead) || !Array.isArray(expectedFiles) || expectedFiles.length < 1 ||
         expectedFiles.length > 500 || expectedFiles.some((item) => !item || typeof item.path !== 'string' ||
           typeof item.status !== 'string' || (item.originalPath !== null && item.originalPath !== undefined && typeof item.originalPath !== 'string'))) {
@@ -371,13 +378,137 @@ class OperationsManager {
       if (commit.exitCode !== 0) {
         throw new Error(`提交未完成；檔案仍可能已暫存。請重新載入變更清單檢查。${safeText(commit.stderr).slice(-800)}`);
       }
+      const committedHead = (await this.git(['rev-parse', '--verify', 'HEAD'])).toLowerCase();
+      const push = await this.run('git.exe', ['-C', this.root, 'push', '--porcelain', 'origin', 'HEAD:refs/heads/master'], {
+        cwd: this.root, timeoutMs: GIT_MUTATION_TIMEOUT,
+        env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+      });
+      const remote = await this.run('git.exe', ['-C', this.root, 'ls-remote', '--exit-code', 'origin', 'refs/heads/master'], {
+        cwd: this.root, timeoutMs: 30000,
+        env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+      });
+      const remoteLines = String(remote.stdout || '').split(/\r?\n/).filter(Boolean);
+      const remoteMatch = remoteLines.length === 1 && /^([a-f0-9]{40})\s+refs\/heads\/master$/i.exec(remoteLines[0]);
+      if (remote.error || remote.timedOut || remote.exitCode !== 0 || !remoteMatch) {
+        const error = new Error('本機提交已建立，但無法確認 GitHub master 是否已更新；請重新查詢狀態後再操作，不要直接重試推送。');
+        error.operationStatus = 'unconfirmed';
+        throw error;
+      }
+      if (remoteMatch[1].toLowerCase() !== committedHead) {
+        if (push.error || push.timedOut || push.exitCode !== 0) {
+          throw new Error(`本機提交已建立，但 GitHub master 尚未更新至 ${committedHead}。請先同步遠端並檢查衝突，再重新整理工作樹。`);
+        }
+        const error = new Error(`GitHub master 回報 ${remoteMatch[1].toLowerCase()}，與本機提交 ${committedHead} 不一致；推送結果未確認，請勿重試。`);
+        error.operationStatus = 'unconfirmed';
+        throw error;
+      }
       return {
         branch: changes.branch,
-        head: await this.git(['rev-parse', '--verify', 'HEAD']),
+        head: committedHead,
         files: selected.length,
-        output: `本機提交已完成，共整理 ${selected.length} 個檔案。`,
+        pushed: true,
+        output: `已將 ${selected.length} 個檔案提交並推送至 GitHub master。`,
       };
     } finally { this.gitMutation = false; }
+  }
+
+  async getReleaseTags() {
+    const result = await this.run('git.exe', ['-C', this.root, 'ls-remote', '--tags', 'origin'], {
+      cwd: this.root, timeoutMs: 30000,
+      env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+    });
+    if (result.error || result.timedOut || result.exitCode !== 0) {
+      throw new Error('無法讀取 GitHub 版本標籤；請確認網路及 GitHub 存取權限。');
+    }
+    const refs = new Map();
+    for (const line of String(result.stdout || '').split(/\r?\n/).filter(Boolean)) {
+      const match = /^([a-f0-9]{40})\s+refs\/tags\/(v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:\^\{\})?$/.exec(line);
+      if (!match) continue;
+      const peeled = line.includes('^{}');
+      const current = refs.get(match[2]) || { tag: match[2], commit: null, object: null };
+      if (peeled) current.commit = match[1].toLowerCase();
+      else current.object = match[1].toLowerCase();
+      refs.set(match[2], current);
+    }
+    return [...refs.values()]
+      .map((release) => ({ tag: release.tag, commit: release.commit || release.object }))
+      .sort((left, right) => {
+        const a = left.tag.slice(1).split('.').map(Number);
+        const b = right.tag.slice(1).split('.').map(Number);
+        return b[0] - a[0] || b[1] - a[1] || b[2] - a[2];
+      });
+  }
+
+  async publishReleaseTag(tag, expectedHead) {
+    if (typeof tag !== 'string' || !RELEASE_TAG.test(tag) || !/^[a-f0-9]{40}$/.test(expectedHead || '')) {
+      throw new Error('版本標籤或目標版本無效；未執行發布。');
+    }
+    if (this.gitMutation || this.activeMutationId) throw new Error('目前已有其他變更或 Production 操作執行中。');
+    this.gitMutation = true;
+    try {
+      const status = await this.getLocalStatus();
+      if (status.branch !== 'master' || !status.clean || status.head !== expectedHead ||
+          status.githubMaster !== expectedHead) {
+        throw new Error('發布版本標籤前，需確認 master 工作樹乾淨且本機、GitHub master 位於同一版本。');
+      }
+      const releases = await this.getReleaseTags();
+      if (releases.some((release) => release.tag === tag)) throw new Error(`GitHub 已存在 ${tag}；版本標籤不可覆寫。`);
+      const existing = await this.git(['tag', '--list', tag]);
+      if (existing === tag) throw new Error(`本機已存在 ${tag}；為避免覆寫標籤，已停止發布。`);
+      const create = await this.run('git.exe', ['-C', this.root, 'tag', '-a', tag, '-m', tag, expectedHead], {
+        cwd: this.root, timeoutMs: GIT_MUTATION_TIMEOUT,
+        env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+      });
+      if (create.error || create.timedOut || create.exitCode !== 0) {
+        throw new Error('本機版本標籤建立失敗；請重新查詢標籤清單後再操作。');
+      }
+      const push = await this.run('git.exe', ['-C', this.root, 'push', 'origin', `refs/tags/${tag}`], {
+        cwd: this.root, timeoutMs: GIT_MUTATION_TIMEOUT,
+        env: { ...process.env, GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0' },
+      });
+      const published = await this.getReleaseTags();
+      const remoteTag = published.find((release) => release.tag === tag);
+      if (!remoteTag || remoteTag.commit !== expectedHead) {
+        const error = new Error(push.error || push.timedOut
+          ? `版本標籤 ${tag} 的推送結果未確認；請重新整理標籤清單，不要重複建立。`
+          : `GitHub 未回報 ${tag} 指向預期版本；標籤發布結果未確認。`);
+        error.operationStatus = 'unconfirmed';
+        throw error;
+      }
+      return { tag, commit: expectedHead, published: true };
+    } finally { this.gitMutation = false; }
+  }
+
+  async getServiceStatus(hostId = DEFAULT_HOST_ID) {
+    const host = this.getHost(hostId);
+    const command = [
+      `for service in ${PETS_SERVICES.map(quotePosix).join(' ')}; do`,
+      '  state=$(systemctl is-active "$service" 2>/dev/null || true)',
+      '  printf "%s=%s\\n" "$service" "${state:-unknown}"',
+      'done',
+    ].join('\n');
+    const result = await this.runSsh(command, { hostId: host.id, timeoutMs: 45000 });
+    if (result.error || result.timedOut || result.exitCode !== 0) {
+      throw new Error('無法讀取 Pets Ubuntu 服務狀態；請確認 SSH 連線與主機指紋。');
+    }
+    const services = String(result.stdout || '').split(/\r?\n/).filter(Boolean).map((line) => {
+      const match = /^(mysql|pets-backend|pets-frontend|nginx)\.service=(active|inactive|failed|activating|deactivating|unknown)$/.exec(line);
+      return match ? { name: match[1] + '.service', status: match[2] } : null;
+    }).filter(Boolean);
+    if (services.length !== PETS_SERVICES.length) throw new Error('Ubuntu 未回傳完整且有效的 Pets 服務狀態。');
+    return { hostId: host.id, services };
+  }
+
+  async getServiceLogs(hostId = DEFAULT_HOST_ID, service) {
+    if (!PETS_SERVICES.includes(service)) throw new Error('服務名稱不在允許清單中。');
+    const result = await this.runSsh(
+      `journalctl -u ${quotePosix(service)} --no-pager -n 120 --output=short-iso`,
+      { hostId, timeoutMs: 45000 },
+    );
+    if (result.error || result.timedOut || result.exitCode !== 0) {
+      throw new Error(`無法讀取 ${service} 日誌；請確認帳號權限及服務設定。`);
+    }
+    return { service, lines: String(result.stdout || '').split(/\r?\n/).filter(Boolean).slice(-120) };
   }
 
   async getLocalStatus() {
@@ -413,6 +544,7 @@ class OperationsManager {
     return {
       branch: branchValue || 'detached HEAD',
       head: head.toLowerCase(),
+      root: this.root,
       clean: entries.length === 0,
       changedCount: entries.length,
       githubMaster,
@@ -421,7 +553,8 @@ class OperationsManager {
   }
 
   sshKeyPath(hostId = DEFAULT_HOST_ID) {
-    return path.join(os.homedir(), '.ssh', `pets3_production-${hostId}`);
+    return this.hostRegistry.get(hostId).keyPath ||
+      path.join(os.homedir(), '.ssh', `pets3_production-${hostId}`);
   }
 
   legacySshKeyPath() {
@@ -429,6 +562,8 @@ class OperationsManager {
   }
 
   async activeSshKeyPath(hostId = DEFAULT_HOST_ID) {
+    const configuredPath = this.hostRegistry.get(hostId).keyPath;
+    if (configuredPath) return configuredPath;
     const hostKey = this.sshKeyPath(hostId);
     try {
       await fs.access(hostKey);
@@ -454,8 +589,13 @@ class OperationsManager {
     return path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe');
   }
 
-  async scanHostKey(host) {
+  sshAddPath() {
+    return path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh-add.exe');
+  }
+
+  async scanHostKey(host, port = 22) {
     if (process.platform !== 'win32') throw new Error('主機指紋管理僅支援此 Windows 管理中心。');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SSH 連接埠無效；未掃描主機金鑰。');
     const windowsKeyscan = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh-keyscan.exe');
     const candidates = [
       path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'usr', 'bin', 'ssh-keyscan.exe'),
@@ -472,7 +612,7 @@ class OperationsManager {
       }
     }
     if (!sshKeyscan) throw new Error('找不到 Git for Windows 或 Windows OpenSSH 的 ssh-keyscan.exe。');
-    const result = await this.run(sshKeyscan, ['-T', '8', '-t', 'ed25519', '-p', '22', host], {
+    const result = await this.run(sshKeyscan, ['-T', '8', '-t', 'ed25519', '-p', String(port), host], {
       cwd: this.root, timeoutMs: 12000,
     });
     if (result.error || result.timedOut || result.exitCode !== 0 || !result.stdout.trim()) {
@@ -516,6 +656,14 @@ class OperationsManager {
     return this.hostRegistry.update(hostId, profile);
   }
 
+  getSettings() {
+    return this.hostRegistry.getSettings();
+  }
+
+  async updateSettings(settings) {
+    return this.hostRegistry.updateSettings(settings);
+  }
+
   async removeHostProfile(hostId, confirmation) {
     return this.hostRegistry.remove(hostId, confirmation);
   }
@@ -552,10 +700,11 @@ class OperationsManager {
     const knownHostsFile = managedKnownHosts ? await this.windowsShortPath(managedKnownHosts) : null;
     const args = [
       '-T', '-i', key,
+      '-p', String(target.sshPort),
       '-o', 'IdentitiesOnly=yes',
       '-o', 'StrictHostKeyChecking=yes',
       '-o', 'BatchMode=yes',
-      '-o', `HostKeyAlias=${host.hostKeyAlias}`,
+      '-o', `HostKeyAlias=${target.hostKeyAlias}`,
       ...(knownHostsFile ? ['-o', `UserKnownHostsFile=${knownHostsFile}`] : []),
       '-o', 'ConnectTimeout=15',
       '-o', 'ServerAliveInterval=15',
@@ -576,7 +725,7 @@ class OperationsManager {
       cwd: __dirname, timeoutMs: action === 'backup' ? 60 * 60 * 1000 : 45000,
       stdinText: JSON.stringify({
         username, password, action, backupName,
-        host: host.host, fingerprint: host.fingerprint.slice('SHA256:'.length),
+        host: host.host, port: host.sshPort, fingerprint: host.fingerprint.slice('SHA256:'.length),
         hostId: host.id, projectRoot: host.projectRoot, backupDirectory: host.backupDirectory,
         stateFile: host.stateFile, publicKey,
       }),
@@ -597,6 +746,101 @@ class OperationsManager {
     let publicKey = null;
     if (exists) publicKey = await this.readSshPublicKey(privateKey);
     return { configured: exists, path: privateKey, publicKey };
+  }
+
+  async getSshAgentStatus(hostId = DEFAULT_HOST_ID) {
+    if (process.platform !== 'win32') throw new Error('Windows SSH Agent 僅支援此 Windows 管理中心。');
+    this.hostRegistry.get(hostId);
+    const powershell = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const service = await this.run(powershell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; (Get-Service -Name ssh-agent -ErrorAction Stop).Status.ToString()",
+    ], { cwd: this.root, timeoutMs: 15000 });
+    if (service.error || service.timedOut || service.exitCode !== 0) {
+      throw new Error('無法查詢 Windows OpenSSH ssh-agent 服務；請確認已安裝 Windows OpenSSH Client。');
+    }
+    const serviceState = String(service.stdout || '').trim();
+    if (!['Running', 'Stopped', 'StartPending', 'StopPending'].includes(serviceState)) {
+      throw new Error('Windows ssh-agent 回報未知服務狀態；未嘗試變更服務。');
+    }
+    const keyPath = await this.activeSshKeyPath(hostId);
+    let configured = false;
+    try {
+      await fs.access(keyPath);
+      configured = true;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    let keys = [];
+    if (serviceState === 'Running') {
+      const identities = await this.run(this.sshAddPath(), ['-l'], { cwd: this.root, timeoutMs: 15000 });
+      const output = `${identities.stdout || ''}\n${identities.stderr || ''}`;
+      if (identities.error || identities.timedOut ||
+          (identities.exitCode !== 0 && !/no identities/i.test(output))) {
+        throw new Error('Windows ssh-agent 正在執行，但無法讀取已載入的金鑰清單。');
+      }
+      keys = [...new Set((output.match(/SHA256:[A-Za-z0-9+/]+/g) || []))];
+    }
+    let selectedFingerprint = null;
+    if (configured) {
+      try {
+        const publicKey = this.validateSshPublicKey((await fs.readFile(`${keyPath}.pub`, 'utf8')).trim());
+        selectedFingerprint = fingerprintOf(Buffer.from(publicKey.split(/\s+/)[1], 'base64'));
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    return {
+      serviceState,
+      loadedKeyCount: keys.length,
+      loadedFingerprints: keys,
+      selectedKeyPath: keyPath,
+      selectedKeyConfigured: configured,
+      selectedKeyLoaded: selectedFingerprint ? keys.includes(selectedFingerprint) : null,
+    };
+  }
+
+  async startSshAgentAndLoadKey(hostId = DEFAULT_HOST_ID) {
+    if (process.platform !== 'win32') throw new Error('Windows SSH Agent 僅支援此 Windows 管理中心。');
+    const status = await this.getSshAgentStatus(hostId);
+    if (status.serviceState === 'StartPending' || status.serviceState === 'StopPending') {
+      throw new Error('Windows SSH Agent 正在變更狀態；請稍後重新檢查後再操作。');
+    }
+    if (!status.selectedKeyConfigured) throw new Error('所選 Pets 主機尚未設定私鑰；尚未啟動 SSH Agent。');
+    if (status.selectedKeyLoaded) {
+      return { launched: false, alreadyLoaded: true, keyPath: status.selectedKeyPath };
+    }
+    const powershell = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const childScript = [
+      "$ErrorActionPreference = 'Stop'",
+      status.serviceState === 'Running' ? '' : "Set-Service -Name ssh-agent -StartupType Manual; Start-Service -Name ssh-agent",
+      `& ${quotePowerShell(this.sshAddPath())} ${quotePowerShell(status.selectedKeyPath)}`,
+      'if ($LASTEXITCODE -ne 0) { Write-Host "ssh-add failed. No passphrase was saved."; Read-Host "Press Enter to close"; exit $LASTEXITCODE }',
+      'Write-Host "The selected Pets key was added to the Windows SSH Agent."',
+      'Read-Host "Press Enter to close this window"',
+    ].filter(Boolean).join('; ');
+    const encodedChildScript = Buffer.from(childScript, 'utf16le').toString('base64');
+    const elevated = status.serviceState !== 'Running';
+    const launcherScript = [
+      `$arguments = '-NoExit -EncodedCommand ${encodedChildScript}'`,
+      `$launch = @{ FilePath = ${quotePowerShell(powershell)}; ArgumentList = $arguments; PassThru = $true }`,
+      elevated ? '$launch.Verb = "RunAs"' : '',
+      '$window = Start-Process @launch',
+      '[Console]::Out.WriteLine("PETS_AGENT_WINDOW_STARTED:" + $window.Id)',
+    ].filter(Boolean).join('; ');
+    const launcher = await this.run(powershell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', launcherScript,
+    ], { cwd: this.root, timeoutMs: 15000 });
+    if (launcher.error || launcher.timedOut || launcher.exitCode !== 0 ||
+        !/PETS_AGENT_WINDOW_STARTED:\d+/.test(launcher.stdout || '')) {
+      throw new Error('無法開啟 SSH Agent 金鑰載入視窗；請確認 UAC 權限或 Windows OpenSSH 狀態。');
+    }
+    return {
+      launched: true,
+      alreadyLoaded: false,
+      elevated,
+      keyPath: status.selectedKeyPath,
+    };
   }
 
   async readSshPublicKey(privateKey) {
@@ -870,22 +1114,17 @@ class OperationsManager {
     }
   }
 
-  async listBackups(credentials, hostId = DEFAULT_HOST_ID) {
+  async listBackups(hostId = DEFAULT_HOST_ID) {
     const host = this.getHost(hostId);
-    let result;
-    if (credentials && typeof credentials.username === 'string' && typeof credentials.password === 'string') {
-      result = await this.runPasswordSshStatus(credentials.username, credentials.password, 'list-backups', undefined, hostId);
-    } else {
-      const command = [
-        `cd -- ${quotePosix(host.projectRoot)} || exit 90`,
-        "database='psop_one'",
-        'if [ -r .env ]; then configured_database=$(sed -n \'s/^DB_NAME=//p\' .env | tail -n 1 | tr -d \'"\\r\'); if [ -n "$configured_database" ]; then database="$configured_database"; fi; fi',
-        'if [[ ! "$database" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then exit 91; fi',
-        'printf "DATABASE=%s\\n" "$database"',
-        `if [ -d ${quotePosix(host.backupDirectory)} ]; then find -- ${quotePosix(host.backupDirectory)} -mindepth 1 -maxdepth 1 -type f -name 'pets_backup_????????_??????.tar.gz' -printf '%f\\n' | sort -r; fi`,
-      ].join('\n');
-      result = await this.runSsh(command, { hostId });
-    }
+    const command = [
+      `cd -- ${quotePosix(host.projectRoot)} || exit 90`,
+      "database='psop_one'",
+      'if [ -r .env ]; then configured_database=$(sed -n \'s/^DB_NAME=//p\' .env | tail -n 1 | tr -d \'"\\r\'); if [ -n "$configured_database" ]; then database="$configured_database"; fi; fi',
+      'if [[ ! "$database" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then exit 91; fi',
+      'printf "DATABASE=%s\\n" "$database"',
+      `if [ -d ${quotePosix(host.backupDirectory)} ]; then find -- ${quotePosix(host.backupDirectory)} -mindepth 1 -maxdepth 1 -type f -name 'pets_backup_????????_??????.tar.gz' -printf '%f\\n' | sort -r; fi`,
+    ].join('\n');
+    const result = await this.runSsh(command, { hostId });
     if (result.timedOut) throw new Error('Production 備份清單查詢逾時。');
     if (result.error || result.exitCode !== 0) {
       const category = String(result.stderr || '').match(/(?:^|\r?\n)PROD_SSH_ERROR=([A-Z_]+)(?:\r?\n|$)/)?.[1];
@@ -907,40 +1146,72 @@ class OperationsManager {
     return { database: databases[0].slice('DATABASE='.length), backups: names };
   }
 
-  async verifyBackupArtifact(credentials, backupName, hostId = DEFAULT_HOST_ID) {
-    if (!credentials || typeof credentials.username !== 'string' ||
-        !/^[A-Za-z0-9._-]{1,64}$/.test(credentials.username) ||
-        typeof credentials.password !== 'string' || credentials.password.length < 1 || credentials.password.length > 1024 ||
-        !SAFE_BACKUP_NAME.test(String(backupName || ''))) {
-      throw new Error('帳號、密碼或備份檔名無效；未執行檢查。');
+  async downloadBackupArtifact(hostId, backupName) {
+    if (!SAFE_BACKUP_NAME.test(String(backupName || ''))) throw new Error('Production 備份檔名無效。');
+    const host = this.getHost(hostId);
+    const key = await this.activeSshKeyPath(host.id);
+    const sshPath = this.sshPath();
+    const scpPath = path.join(path.dirname(sshPath), 'scp.exe');
+    await Promise.all([fs.access(scpPath), fs.access(key)]).catch(() => {
+      throw new Error('找不到 Windows OpenSSH SCP 或 Production 私鑰，未建立連線。');
+    });
+    const managedKnownHosts = this.hostRegistry.knownHostsFile(host.id);
+    const knownHostsFile = managedKnownHosts ? await this.windowsShortPath(managedKnownHosts) : null;
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'pets-backup-download-'));
+    const destination = path.join(directory, backupName);
+    const remotePath = `${host.username}@${host.host}:${host.backupDirectory}/${backupName}`;
+    const args = [
+      '-B', '-P', String(host.sshPort), '-i', key,
+      '-o', 'IdentitiesOnly=yes',
+      '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'BatchMode=yes',
+      '-o', `HostKeyAlias=${host.hostKeyAlias}`,
+      ...(knownHostsFile ? ['-o', `UserKnownHostsFile=${knownHostsFile}`] : []),
+      '-o', 'ConnectTimeout=15',
+      remotePath, destination,
+    ];
+    try {
+      const result = await this.run(scpPath, args, { cwd: this.root, timeoutMs: 60 * 60 * 1000 });
+      if (result.error || result.timedOut || result.exitCode !== 0) {
+        throw new Error(result.timedOut
+          ? 'Production 備份下載逾時；請確認本機下載資料夾後再操作。'
+          : 'Production 備份下載失敗；請確認 SSH 私鑰、主機指紋與備份檔案權限。');
+      }
+      const stat = await fs.lstat(destination);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0) {
+        throw new Error('下載的 Production 備份不是有效的一般檔案。');
+      }
+      return { directory, path: destination, name: backupName, size: stat.size };
+    } catch (error) {
+      await fs.rm(directory, { recursive: true, force: true });
+      throw error;
     }
-    const result = await this.runPasswordSshStatus(credentials.username, credentials.password, 'backup-verify', backupName, hostId);
-    if (result.timedOut || result.error) throw new Error('備份檢查連線中斷或逾時；結果未確認。');
-    const marker = String(result.stdout || '').match(/(?:^|\r?\n)BACKUP_VERIFY=([A-Z_]+)(?:\r?\n|$)/)?.[1];
-    if (result.exitCode !== 0 || marker !== 'PASS') {
-      const reasons = {
-        ARCHIVE_INVALID: '備份檔不存在、為空或不是一般檔案。',
-        SIDECAR_SYMLINK: 'checksum 檔是符號連結，安全檢查已拒絕。',
-        SIDECAR_MISSING: '找不到 checksum 檔。',
-        SIDECAR_NOT_REGULAR: 'checksum 路徑不是一般檔案。',
-        SIDECAR_UNREADABLE: '目前 SSH 帳號無法讀取 checksum 檔。',
-        SIDECAR_LINE_COUNT_INVALID: 'checksum 檔不是單一資料列。',
-        SIDECAR_FORMAT_INVALID: 'checksum 內容格式不正確，或記錄的檔名與所選備份不一致。',
-        SIDECAR_READ_FAILED: '無法讀取 checksum 檔。',
-        CHECKSUM_MISMATCH: '備份檔與 checksum 不一致。',
-      };
-      throw new Error(`備份驗證未通過：${reasons[marker] || '遠端未回傳有效的驗證結果。'}`);
+  }
+
+  async verifyBackupArtifactWithKey(backupName, hostId = DEFAULT_HOST_ID) {
+    if (!SAFE_BACKUP_NAME.test(String(backupName || ''))) throw new Error('Production 備份檔名無效。');
+    const host = this.getHost(hostId);
+    const archive = `${host.backupDirectory}/${backupName}`;
+    const checksum = `${archive}.sha256`;
+    const command = [
+      `test -f ${quotePosix(archive)} && test ! -L ${quotePosix(archive)}`,
+      `test -f ${quotePosix(checksum)} && test ! -L ${quotePosix(checksum)}`,
+      `cd -- ${quotePosix(host.backupDirectory)} && sha256sum --check --status ${quotePosix(`${backupName}.sha256`)}`,
+    ].join(' && ');
+    const result = await this.runSsh(command, { hostId: host.id, timeoutMs: 120000 });
+    if (result.error || result.timedOut || result.exitCode !== 0) {
+      throw new Error('備份檔或 checksum 驗證失敗；請重新整理備份清單。');
     }
-    return { backupName, verified: true, detail: '備份檔存在且 checksum 相符。' };
+    return { backupName, verified: true };
   }
 
   async newOperation(kind) {
     if (this.activeMutationId || this.gitMutation) throw new Error('目前已有其他操作執行中，請等待它完成。');
     const operation = {
       id: randomUUID(), kind, status: 'running', stage: '準備中',
-      createdAt: this.now(), updatedAt: this.now(), confirmation: null,
+      createdAt: this.now(), updatedAt: this.now(),
       summary: null, output: [], error: null, result: null,
-      pendingPrompt: null, promptResolver: null, sideEffectStarted: false,
+      sideEffectStarted: false,
     };
     this.operations.set(operation.id, operation);
     this.activeMutationId = operation.id;
@@ -951,7 +1222,7 @@ class OperationsManager {
   pruneOperations() {
     if (this.operations.size <= 40) return;
     for (const [id, operation] of this.operations) {
-      if (id !== this.activeMutationId && !['running', 'waiting-confirmation'].includes(operation.status)) {
+      if (id !== this.activeMutationId && operation.status !== 'running') {
         this.operations.delete(id);
         if (this.operations.size <= 30) break;
       }
@@ -962,12 +1233,6 @@ class OperationsManager {
     if (this.gitMutation) throw new Error('目前已有本機版本操作執行中，請等待它完成。');
     if (!MUTATING_ACTIONS.has(kind)) throw new Error('不支援的管理操作。');
     this.getHost(payload.hostId || DEFAULT_HOST_ID);
-    if (kind === 'backup' && payload.confirmation !== 'BACKUP') throw new Error('備份確認文字不符；未執行操作。');
-    if (kind === 'backup' && (!payload.credentials || typeof payload.credentials.username !== 'string' ||
-        !/^[A-Za-z0-9._-]{1,64}$/.test(payload.credentials.username) ||
-        typeof payload.credentials.password !== 'string' || payload.credentials.password.length < 1 || payload.credentials.password.length > 1024)) {
-      throw new Error('請重新輸入有效的 Production 帳號與密碼；未執行備份。');
-    }
     if (kind === 'bootstrap') {
       const host = this.getHost(payload.hostId || DEFAULT_HOST_ID);
       if (!['pets', 'pets-2'].includes(host.id)) {
@@ -983,10 +1248,12 @@ class OperationsManager {
         throw new Error('首次建置資料無效；需完成版本相容與 GitHub 讀取方式確認，並提供有效的管理者帳密。');
       }
     }
-    if (kind === 'deploy' && payload.confirmation !== 'DEPLOY') throw new Error('部署確認文字不符；未執行操作。');
-    if (kind === 'restore' && (!SAFE_BACKUP_NAME.test(String(payload.backupName || '')) ||
-        payload.servicesStopped !== true || payload.confirmation !== 'RESTORE')) {
-      throw new Error('還原備份或人工確認無效；未執行操作。');
+    if (kind === 'service-control' &&
+        (!['start', 'restart', 'stop'].includes(payload.action))) {
+      throw new Error('Pets 服務操作無效；未執行操作。');
+    }
+    if (kind === 'restore' && !SAFE_BACKUP_NAME.test(String(payload.backupName || ''))) {
+      throw new Error('備份檔名無效；未執行還原。');
     }
     const operation = await this.newOperation(kind);
     operation.promise = this.performOperation(operation, payload)
@@ -999,9 +1266,6 @@ class OperationsManager {
         if (payload.credentials) payload.credentials.password = '';
         if (typeof payload.sudoPassword === 'string') payload.sudoPassword = '';
         if (typeof payload.ownerPassword === 'string') payload.ownerPassword = '';
-        operation.confirmation = null;
-        operation.pendingPrompt = null;
-        operation.promptResolver = null;
         operation.updatedAt = this.now();
         if (this.activeMutationId === operation.id) this.activeMutationId = null;
       });
@@ -1012,7 +1276,36 @@ class OperationsManager {
     if (operation.kind === 'backup') await this.performBackup(operation, payload);
     else if (operation.kind === 'bootstrap') await this.performBootstrap(operation, payload);
     else if (operation.kind === 'restore') await this.performRestore(operation, payload);
+    else if (operation.kind === 'service-control') await this.performServiceControl(operation, payload);
     else await this.performDeployment(operation, payload);
+  }
+
+  async performServiceControl(operation, payload) {
+    const host = this.getHost(payload.hostId || DEFAULT_HOST_ID);
+    const action = payload.action;
+    if (!['start', 'restart', 'stop'].includes(action)) throw new Error('Pets 服務操作無效。');
+    const services = action === 'stop' ? [...MANAGED_PETS_SERVICES].reverse() : MANAGED_PETS_SERVICES;
+    const completed = [];
+    for (const service of services) {
+      operation.stage = `${action === 'start' ? '啟動' : action === 'stop' ? '停止' : '重新啟動'} ${service}`;
+      const result = await this.runSsh(`sudo -n /usr/bin/systemctl ${action} ${quotePosix(service)}`, {
+        hostId: host.id, timeoutMs: 90000,
+        onSpawn: () => { operation.sideEffectStarted = true; },
+      });
+      for (const line of `${result.stdout}\n${result.stderr}`.split(/\r?\n/).filter(Boolean)) this.addOutput(operation, line);
+      if (result.error || result.timedOut) {
+        throw new Error(`${service} ${action} 命令中斷或逾時；請重新查詢服務狀態，不要直接重試。`);
+      }
+      if (result.exitCode !== 0) {
+        const error = new Error(`${service} ${action} 失敗；已完成：${completed.join('、') || '無'}。請查閱服務狀態與日誌。`);
+        error.operationStatus = completed.length ? 'unconfirmed' : 'failed';
+        throw error;
+      }
+      completed.push(service);
+    }
+    operation.status = 'succeeded';
+    operation.stage = `Pets Backend／Frontend 已${action === 'start' ? '啟動' : action === 'stop' ? '停止' : '重新啟動'}`;
+    operation.summary = `Pets Backend／Frontend 已${action === 'start' ? '啟動' : action === 'stop' ? '停止' : '重新啟動'}。`;
   }
 
   async performBootstrap(operation, payload) {
@@ -1028,6 +1321,13 @@ class OperationsManager {
     const scriptInput = [
       `export PETS_BOOTSTRAP_USER=${quotePosix(host.username)}`,
       `export PETS_BOOTSTRAP_HOST_ID=${quotePosix(host.id)}`,
+      `export PETS_PROJECT_ROOT=${quotePosix(host.projectRoot)}`,
+      `export PETS_BACKUP_DIR=${quotePosix(host.backupDirectory)}`,
+      `export PETS_STATE_DIR=${quotePosix(path.posix.dirname(host.stateFile))}`,
+      `export PETS_PUBLIC_PORT=${quotePosix(String(host.publicPort))}`,
+      `export PETS_BACKEND_PORT=${quotePosix(String(host.backendPort))}`,
+      `export PETS_FRONTEND_PORT=${quotePosix(String(host.frontendPort))}`,
+      `export PETS_ALLOWED_ORIGINS=${quotePosix(host.allowedOrigins.join(','))}`,
       `export PETS_BOOTSTRAP_OWNER_USERNAME=${quotePosix(payload.ownerUsername)}`,
       `export PETS_BOOTSTRAP_OWNER_PASSWORD_B64=${quotePosix(ownerPasswordBase64)}`,
       script,
@@ -1062,21 +1362,23 @@ class OperationsManager {
   async performBackup(operation, payload) {
     operation.stage = '連線並執行備份腳本';
     this.addOutput(operation, '正在連線並準備執行 Production 備份；請保持管理中心視窗開啟。');
-    const credentials = payload.credentials;
     const host = this.getHost(payload.hostId || DEFAULT_HOST_ID);
-    const result = await this.runPasswordSshStatus(credentials.username, credentials.password, 'backup', undefined, host.id);
-    operation.sideEffectStarted = /(?:^|\r?\n)PROD_SSH_COMMAND_STARTED=1(?:\r?\n|$)/.test(result.stderr || '');
-    for (const line of `${result.stdout}\n${result.stderr}`.split(/\r?\n/).filter((line) => line && line !== 'PROD_SSH_COMMAND_STARTED=1')) this.addOutput(operation, line);
+    const result = await this.runSsh(
+      `cd -- ${quotePosix(host.projectRoot)} && BACKUP_DIR=${quotePosix(host.backupDirectory)} exec bash ${quotePosix(`${host.projectRoot}/deploy/backup.sh`)}`,
+      {
+        hostId: host.id,
+        timeoutMs: 60 * 60 * 1000,
+        onSpawn: () => { operation.sideEffectStarted = true; },
+      },
+    );
+    for (const line of `${result.stdout}\n${result.stderr}`.split(/\r?\n/).filter(Boolean)) this.addOutput(operation, line);
     if (result.timedOut || result.error) {
       if (operation.sideEffectStarted) throw new Error('備份命令中斷或逾時；遠端結果未確認，請先查詢備份清單再決定是否重試。');
-      const error = new Error('SSH 連線未完成，備份命令尚未送出；請確認帳號、密碼及主機指紋。');
+      const error = new Error('SSH 連線未完成，備份命令尚未送出；請確認私鑰與主機指紋設定。');
       error.operationStatus = 'failed';
       throw error;
     }
     if (result.exitCode !== 0) {
-      if (operation.sideEffectStarted && !/^\[backup\.sh ERROR\]/m.test(result.stdout || '')) {
-        throw new Error('SSH 連線在備份結果確認前中斷；遠端結果未確認，請先查詢備份清單再決定是否重試。');
-      }
       const error = new Error('備份腳本回報失敗；請查看操作摘要並確認遠端備份清單。');
       error.operationStatus = 'failed';
       throw error;
@@ -1088,13 +1390,7 @@ class OperationsManager {
     const name = backupPath.startsWith(prefix) ? backupPath.slice(prefix.length) : '';
     if (!SAFE_BACKUP_NAME.test(name)) throw new Error('備份檔路徑或檔名不符合允許格式；結果未確認。');
     operation.stage = '驗證備份檔與 checksum';
-    try {
-      await this.verifyBackupArtifact(credentials, name, host.id);
-    } catch (verificationError) {
-      const error = new Error(`${verificationError.message} 不能回報備份成功。`);
-      error.operationStatus = 'failed';
-      throw error;
-    }
+    await this.verifyBackupArtifactWithKey(name, host.id);
     operation.status = 'succeeded';
     operation.stage = '備份與 checksum 驗證成功';
     operation.result = { backupName: name, verified: true };
@@ -1105,77 +1401,144 @@ class OperationsManager {
     const host = this.getHost(payload.hostId || DEFAULT_HOST_ID);
     const name = String(payload.backupName || '');
     if (!SAFE_BACKUP_NAME.test(name)) throw new Error('所選備份檔名無效。');
-    if (payload.servicesStopped !== true) throw new Error('必須先確認 pets-backend.service 與 pets-frontend.service 均已停止。');
-    if (payload.confirmation !== 'RESTORE') throw new Error('還原確認文字不符；未送出還原命令。');
     operation.stage = '再次確認所選備份仍存在';
     const exactPath = host.backupDirectory + '/' + name;
     const check = await this.runSsh(`test -f ${quotePosix(exactPath)} && test ! -L ${quotePosix(exactPath)}`, { timeoutMs: 30000, hostId: host.id });
     if (check.error || check.timedOut || check.exitCode !== 0) throw new Error('所選 Production 備份不存在或無法確認；未送出還原命令。');
-    operation.stage = '執行正式資料還原';
-    this.addOutput(operation, `正在連線並準備還原：${name}。請保持管理中心視窗開啟。`);
-    const restoreScript = host.projectRoot + '/deploy/restore.sh';
-    const remoteCommand = `cd -- ${quotePosix(host.projectRoot)} && printf '%s\\n' RESTORE | exec bash ${quotePosix(restoreScript)} ${quotePosix(exactPath)}`;
-    const result = await this.runSsh(remoteCommand, {
-      timeoutMs: 60 * 60 * 1000,
-      hostId: host.id,
-      onSpawn: () => { operation.sideEffectStarted = true; },
-    });
-    for (const line of `${result.stdout}\n${result.stderr}`.split(/\r?\n/).filter(Boolean)) this.addOutput(operation, line);
-    if (result.timedOut || result.error) throw new Error('還原命令中斷或逾時；遠端結果未確認。請勿假設還原失敗或重試，先人工確認 Production 狀態。');
-    if (result.exitCode !== 0 && /^\[restore\.sh ERROR\]/m.test(result.stdout + '\n' + result.stderr)) {
-      const error = new Error('還原腳本回報失敗；請檢查 Production 狀態及操作摘要。');
-      error.operationStatus = 'failed';
-      throw error;
+    const currentServices = await this.getServiceStatus(host.id);
+    const previouslyActive = currentServices.services
+      .filter((service) => MANAGED_PETS_SERVICES.includes(service.name) && service.status === 'active')
+      .map((service) => service.name);
+    let restoreError = null;
+    operation.stage = '暫停 Pets Backend／Frontend';
+    try {
+      for (const service of [...MANAGED_PETS_SERVICES].reverse()) {
+        const stop = await this.runSsh(`sudo -n /usr/bin/systemctl stop ${quotePosix(service)}`, {
+          hostId: host.id,
+          timeoutMs: 90000,
+          onSpawn: () => { operation.sideEffectStarted = true; },
+        });
+        if (stop.error || stop.timedOut || stop.exitCode !== 0) {
+          throw new Error(`${service} 無法停止，已取消還原；請重新查詢服務狀態。`);
+        }
+      }
+      operation.stage = '還原 Production 資料與檔案';
+      this.addOutput(operation, `正在還原備份 ${name}；操作完成後會恢復原本運作中的 Pets 應用服務。`);
+      const restoreScript = host.projectRoot + '/deploy/restore.sh';
+      const result = await this.runSsh(
+        `cd -- ${quotePosix(host.projectRoot)} && exec bash ${quotePosix(restoreScript)} ${quotePosix(exactPath)}`,
+        {
+          timeoutMs: 60 * 60 * 1000,
+          hostId: host.id,
+          stdinText: 'RESTORE\n',
+          onSpawn: () => { operation.sideEffectStarted = true; },
+        },
+      );
+      for (const line of `${result.stdout}\n${result.stderr}`.split(/\r?\n/).filter(Boolean)) this.addOutput(operation, line);
+      if (result.timedOut || result.error) throw new Error('還原命令中斷或逾時；遠端結果未確認。請先查詢資料與服務狀態，不要直接重試。');
+      if (result.exitCode !== 0) {
+        const error = new Error('還原腳本回報失敗；請查看操作摘要及 Production 狀態。');
+        error.operationStatus = 'failed';
+        throw error;
+      }
+      if (!/^\[restore\.sh SUCCESS\] Database, \d+ Contract PDF file\(s\), and \d+ uploaded media file\(s\) restored and verified\.$/m.test(result.stdout)) {
+        throw new Error('還原腳本未回報有效成功標記；請先確認 Production 狀態。');
+      }
+    } catch (error) {
+      restoreError = error;
     }
-    if (result.exitCode !== 0 || !/^\[restore\.sh SUCCESS\] Database and \d+ Contract PDF file\(s\) restored and verified\.$/m.test(result.stdout)) {
-      throw new Error('還原腳本未回報有效成功標記；請查看 Production 狀態並人工確認。');
+
+    const startErrors = [];
+    for (const service of MANAGED_PETS_SERVICES) {
+      if (!previouslyActive.includes(service)) continue;
+      let start;
+      try {
+        start = await this.runSsh(`sudo -n /usr/bin/systemctl start ${quotePosix(service)}`, {
+          hostId: host.id,
+          timeoutMs: 90000,
+          onSpawn: () => { operation.sideEffectStarted = true; },
+        });
+      } catch (error) {
+        startErrors.push(`${service} (${safeText(error.message || 'SSH 連線失敗')})`);
+        continue;
+      }
+      if (start.error || start.timedOut || start.exitCode !== 0) startErrors.push(service);
     }
+    if (restoreError) {
+      if (startErrors.length) restoreError.message += ` 原本運作中的服務未能全部恢復：${startErrors.join('、')}。`;
+      throw restoreError;
+    }
+    if (startErrors.length) throw new Error(`資料還原成功，但應用服務未能全部恢復：${startErrors.join('、')}。請立即查詢服務狀態。`);
     operation.status = 'succeeded';
-    operation.stage = '還原腳本成功標記與退出碼已確認';
+    operation.stage = '還原資料與驗證完成';
     operation.result = { backupName: name, verified: true };
-    operation.summary = `還原完成：${name}；還原腳本成功標記已確認。`;
+    operation.summary = `還原完成：${name}；資料庫、合約 PDF 與媒體檔已驗證。`;
   }
 
-  async waitForPrompt(operation, child, prompt) {
-    if (!prompt || !['push-authorization', 'unverified-recovery', 'deploy-freeze', 'browser-acceptance', 'remote-confirmation'].includes(prompt.type)) {
-      throw new Error('部署入口回報未知的確認步驟。');
+  async checkSiteAvailability(siteUrl) {
+    let url;
+    try { url = new URL(siteUrl); }
+    catch { throw new Error('Pets 網站網址無效；未完成自動網站檢查。'); }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+      throw new Error('Pets 網站網址不符合允許格式；未完成自動網站檢查。');
     }
-    operation.status = 'waiting-confirmation';
-    operation.stage = prompt.type;
-    operation.confirmation = { type: prompt.type, message: safeText(prompt.message), expectedCommit: prompt.expectedCommit || null };
-    operation.pendingPrompt = prompt.type;
-    const value = await new Promise((resolve, reject) => {
-      operation.promptResolver = { resolve, reject };
-      const timeout = setTimeout(() => reject(new Error('網頁確認等待逾時；部署結果需重新查詢。')), 15 * 60 * 1000);
-      operation.promptResolver.timeout = timeout;
-    });
-    const expected = {
-      'push-authorization': prompt.expectedCommit,
-      'unverified-recovery': `RECOVER ${prompt.expectedCommit}`,
-      'deploy-freeze': `DEPLOY ${prompt.expectedCommit} FREEZE`,
-      'browser-acceptance': 'PASS',
-      'remote-confirmation': 'CONFIRM',
-    }[prompt.type];
-    if (value !== '' && value !== expected) throw new Error('確認輸入與目前步驟不符。');
-    if (prompt.type === 'push-authorization' && value !== '') operation.sideEffectStarted = true;
-    if (prompt.type === 'deploy-freeze' && value !== '') operation.sideEffectStarted = true;
-    operation.confirmation = null;
-    operation.pendingPrompt = null;
-    operation.promptResolver = null;
-    operation.status = 'running';
-    operation.stage = value === ''
-      ? '已取消目前確認；正在結束部署流程'
-      : ({
-        'push-authorization': '已授權推送；正在推送並核對 GitHub master',
-        'unverified-recovery': '已授權封存未驗收部署紀錄；正在準備重新部署',
-        'deploy-freeze': '已確認部署凍結；正在啟動 Production 部署',
-        'browser-acceptance': '正在確認人工驗收結果',
-        'remote-confirmation': '正在提交 Production 驗收確認',
-      }[prompt.type] || '正在繼續部署流程');
+    let response;
+    try {
+      response = await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(20000) });
+    } catch {
+      throw new Error(`無法連線 Pets 網站 ${url.origin}；部署保留為未驗收狀態。`);
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`Pets 網站回應 HTTP ${response.status}；部署保留為未驗收狀態。`);
+    }
+    await response.body?.cancel();
+    return { status: response.status, url: url.origin };
+  }
+
+  async resolveDeploymentPrompt(operation, child, prompt, host) {
+    if (!prompt || !['push-authorization', 'unverified-recovery', 'deploy-freeze', 'browser-acceptance', 'remote-confirmation'].includes(prompt.type)) {
+      throw new Error('部署入口回報未知步驟；已停止自動繼續。');
+    }
+    const expectedCommit = operation.result?.expectedCommit;
+    if (prompt.type === 'push-authorization') {
+      throw new Error('部署入口要求推送版本，但一鍵部署只接受已同步至 GitHub 的 Pets 標籤；請先同步版本。');
+    }
+    if (prompt.type === 'unverified-recovery') {
+      throw new Error('Production 有尚未驗收的前次部署；需先查明狀態並完成復原，未自動覆蓋。');
+    }
+    let value;
+    if (prompt.type === 'deploy-freeze') {
+      if (!expectedCommit || prompt.expectedCommit?.toLowerCase() !== expectedCommit.toLowerCase()) {
+        throw new Error('部署入口的 SHA 與所選 Pets 版本不一致；未自動繼續。');
+      }
+      const current = await this.getLocalStatus();
+      if (!current.clean || current.branch !== 'master' ||
+          current.head !== expectedCommit || current.githubMaster !== expectedCommit) {
+        throw new Error('部署前 master 已不再與所選 Pets 版本同步；未啟動部署。');
+      }
+      value = `DEPLOY ${expectedCommit} FREEZE`;
+      operation.sideEffectStarted = true;
+    } else if (prompt.type === 'browser-acceptance') {
+      if (!operation.output.some((line) => line.includes('All Technical Health Checks PASSED'))) {
+        throw new Error('Pets 部署技術檢查未通過；不會自動標記驗收成功。');
+      }
+      const site = await this.checkSiteAvailability(host.siteUrl);
+      operation.result = { ...operation.result, site };
+      this.addOutput(operation, `Pets 網站自動檢查通過：HTTP ${site.status}。`);
+      value = 'PASS';
+    } else {
+      if (!operation.result?.site) throw new Error('尚未通過 Pets 網站自動檢查；不會提交驗收狀態。');
+      value = 'CONFIRM';
+    }
+    operation.stage = prompt.type === 'browser-acceptance'
+      ? 'Pets 網站自動檢查通過，正在確認部署狀態'
+      : prompt.type === 'remote-confirmation'
+        ? '正在完成 Pets Production 部署狀態更新'
+        : 'Pets 版本與 GitHub master 已核對，正在部署';
     operation.updatedAt = this.now();
-    if (value !== '') this.addOutput(operation, `已收到「${prompt.type}」確認；部署流程正在繼續。`);
+    this.addOutput(operation, `已完成自動步驟：${prompt.type}。`);
     child.stdin.write(value + '\n');
-    return value;
   }
 
   async performDeployment(operation, payload = {}) {
@@ -1183,6 +1546,15 @@ class OperationsManager {
     const status = await this.getLocalStatus();
     if (status.branch !== 'master') throw new Error(`目前分支為「${status.branch}」，部署只允許 master。`);
     if (!status.clean) throw new Error(`工作樹有 ${status.changedCount} 項未提交或未追蹤變更；既有部署安全檢查會阻擋部署。`);
+    if (payload.releaseTag !== undefined) {
+      if (typeof payload.releaseTag !== 'string' || !RELEASE_TAG.test(payload.releaseTag)) {
+        throw new Error('部署版本標籤格式無效；未啟動部署。');
+      }
+      const release = (await this.getReleaseTags()).find((item) => item.tag === payload.releaseTag);
+      if (!release || release.commit !== status.head || status.githubMaster !== status.head) {
+        throw new Error('Pets 既有部署只接受與 GitHub master 相同的已發布版本；請先同步 master 並重新整理版本。');
+      }
+    }
     operation.result = { expectedCommit: status.head };
     operation.stage = '啟動既有 Production 部署入口';
     const powershell = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
@@ -1199,8 +1571,14 @@ class OperationsManager {
     const processHandle = createChild(powershell, [
       '-NoProfile', '-File', script, '-ExpectedCommit', status.head, '-WebControl',
       '-SshTarget', `${host.username}@${host.host}`,
+      '-SshPort', String(host.sshPort),
+      '-SshKeyPath', await this.activeSshKeyPath(host.id),
       '-ProductionRoot', host.projectRoot, '-StateFile', host.stateFile,
       '-BackupDirectory', host.backupDirectory, '-SiteUrl', host.siteUrl,
+      '-PublicPort', String(host.publicPort),
+      '-BackendPort', String(host.backendPort),
+      '-FrontendPort', String(host.frontendPort),
+      '-AllowedOrigins', host.allowedOrigins.join(','),
       '-HostKeyAlias', host.hostKeyAlias,
       '-KnownHostsFile', knownHostsFile,
     ], {
@@ -1213,7 +1591,7 @@ class OperationsManager {
           try { parsed.prompt = JSON.parse(line.slice('OPS_PROMPT:'.length)); }
           catch { parsed.prompt = { type: 'invalid' }; }
           const currentPrompt = parsed.prompt;
-          this.waitForPrompt(operation, processHandle.child, currentPrompt).catch((error) => {
+          this.resolveDeploymentPrompt(operation, processHandle.child, currentPrompt, host).catch((error) => {
             operation.error = safeText(error.message);
             operation.status = operation.sideEffectStarted ? 'unconfirmed' : 'failed';
             processHandle.child.stdin.write('\n');
@@ -1278,28 +1656,6 @@ class OperationsManager {
       throw error;
     }
     throw new Error(result.exitCode === 0 ? '部署入口未回報有效的最終成功狀態。' : (operation.error || '部署入口未成功完成。'));
-  }
-
-  async submitConfirmation(id, value) {
-    const operation = this.operations.get(id);
-    if (!operation || operation.status !== 'waiting-confirmation' || !operation.promptResolver) throw new Error('目前沒有等待中的網頁確認步驟。');
-    const prompt = operation.confirmation;
-    const expected = {
-      'push-authorization': prompt.expectedCommit,
-      'unverified-recovery': `RECOVER ${prompt.expectedCommit}`,
-      'deploy-freeze': `DEPLOY ${prompt.expectedCommit} FREEZE`,
-      'browser-acceptance': 'PASS',
-      'remote-confirmation': 'CONFIRM',
-    }[prompt.type];
-    if (value !== '' && value !== expected) throw new Error('確認文字不符；尚未傳送給部署入口。');
-    const waiter = operation.promptResolver;
-    clearTimeout(waiter.timeout);
-    waiter.resolve(value);
-    return this.publicOperation(operation);
-  }
-
-  async cancelAtPrompt(id) {
-    return this.submitConfirmation(id, '');
   }
 
   getOperation(id) {

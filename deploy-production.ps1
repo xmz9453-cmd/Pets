@@ -6,6 +6,10 @@ param(
     [switch]$WebControl,
     [ValidatePattern('^[A-Za-z0-9._-]{1,64}@[A-Za-z0-9.-]{1,253}$')]
     [string]$SshTarget = 'zhe@175.183.34.91',
+    [ValidateRange(1, 65535)]
+    [int]$SshPort = 22,
+    [ValidateNotNullOrEmpty()]
+    [string]$SshKeyPath = (Join-Path $HOME '.ssh\pets3_production'),
     [ValidatePattern('^/[A-Za-z0-9._/-]+$')]
     [string]$ProductionRoot = '/home/zhe/pets',
     [ValidatePattern('^/[A-Za-z0-9._/-]+$')]
@@ -14,6 +18,14 @@ param(
     [string]$BackupDirectory = '/home/zhe/pets-backups',
     [ValidatePattern('^https?://[A-Za-z0-9.-]+(?::\d{1,5})?/?$')]
     [string]$SiteUrl = 'http://175.183.34.91/',
+    [ValidateRange(1, 65535)]
+    [int]$PublicPort = 80,
+    [ValidateRange(1, 65535)]
+    [int]$BackendPort = 3001,
+    [ValidateRange(1, 65535)]
+    [int]$FrontendPort = 3000,
+    [ValidatePattern('^https?://[A-Za-z0-9.-]+(?::\d{1,5})?(,https?://[A-Za-z0-9.-]+(?::\d{1,5})?)*$')]
+    [string]$AllowedOrigins = 'http://175.183.34.91',
     [ValidatePattern('^[A-Za-z0-9.-]{1,253}$')]
     [string]$HostKeyAlias = '175.183.34.91',
     [ValidateNotNullOrEmpty()]
@@ -24,13 +36,18 @@ $ErrorActionPreference = 'Stop'
 
 $script:RepositoryRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $script:SshPath = Join-Path $env:WINDIR 'System32\OpenSSH\ssh.exe'
-$script:SshKey = Join-Path $HOME '.ssh\pets3_production'
+$script:SshKey = $SshKeyPath
 $script:SshTarget = $SshTarget
+$script:SshPort = $SshPort
 $script:ProductionRoot = $ProductionRoot
 $script:StateFile = $StateFile
 $script:StateDirectory = $StateFile.Substring(0, $StateFile.LastIndexOf('/'))
 $script:BackupDirectory = $BackupDirectory
 $script:SiteUrl = $SiteUrl.TrimEnd('/')
+$script:PublicPort = $PublicPort
+$script:BackendPort = $BackendPort
+$script:FrontendPort = $FrontendPort
+$script:AllowedOrigins = $AllowedOrigins
 $script:HostKeyAlias = $HostKeyAlias
 $script:KnownHostsFile = $KnownHostsFile
 $script:ExpectedRemoteUrl = 'https://github.com/xmz9453-cmd/Pets.git'
@@ -163,6 +180,7 @@ function Invoke-ReadOnlySsh {
 
     $arguments = @(
         '-T', '-i', $script:SshKey,
+        '-p', [string]$script:SshPort,
         '-o', 'IdentitiesOnly=yes',
         '-o', 'StrictHostKeyChecking=yes',
         '-o', "HostKeyAlias=$script:HostKeyAlias",
@@ -222,6 +240,7 @@ function Invoke-ReadOnlySsh {
 
 function Test-ProductionSshAuthentication {
     $output = & $script:SshPath -T -i $script:SshKey `
+        -p $script:SshPort `
         -o IdentitiesOnly=yes `
         -o StrictHostKeyChecking=yes `
         -o "HostKeyAlias=$script:HostKeyAlias" `
@@ -235,7 +254,7 @@ function Test-ProductionSshAuthentication {
     if ($exitCode -ne 0) {
         $diagnostic = ($output | ForEach-Object { "$_" }) -join "`n"
         if ($diagnostic -match '(?im)Permission denied \(publickey(?:,password)?\)') {
-            throw 'SSH 伺服器拒絕了管理中心設定的部署金鑰；正式部署尚未開始。請管理者核對對應公鑰是否已授權給 zhe 帳號，或改用已授權的正確私鑰。'
+            throw "SSH 伺服器拒絕了管理中心設定的部署金鑰；正式部署尚未開始。請管理者核對對應公鑰是否已授權給 $($script:SshTarget.Split('@')[0]) 帳號，或改用已授權的正確私鑰。"
         }
         throw "Production SSH key authentication preflight failed with exit code $exitCode; deployment was not authorized or started."
     }
@@ -366,6 +385,9 @@ try {
     if (-not (Test-Path -LiteralPath $script:SshKey -PathType Leaf)) {
         throw "Production SSH key was not found at '$script:SshKey'."
     }
+    if ($script:BackendPort -eq $script:FrontendPort) {
+        throw 'Backend and Frontend ports must be different.'
+    }
 
     $branch = Invoke-Git -Arguments @('branch', '--show-current')
     if ($branch -cne 'master') {
@@ -485,6 +507,10 @@ fi
 export PETS_DEPLOY_ROOT='__PRODUCTION_ROOT__'
 export BACKUP_DIR='__BACKUP_DIRECTORY__'
 export STATE_DIR='__STATE_DIRECTORY__'
+export PETS_DEPLOY_PUBLIC_PORT='__PUBLIC_PORT__'
+export PETS_DEPLOY_BACKEND_PORT='__BACKEND_PORT__'
+export PETS_DEPLOY_FRONTEND_PORT='__FRONTEND_PORT__'
+export PETS_DEPLOY_ALLOWED_ORIGINS='__ALLOWED_ORIGINS__'
 export PETS_DEPLOY_LOCK_HELD=1
 if bash "$tmp_dir/deploy/deploy.sh" '__EXPECTED_SHA__'__RECOVERY_ARGUMENT__; then
   deploy_exit_code=0
@@ -496,6 +522,10 @@ exit "$deploy_exit_code"
     $bootstrapScript = $bootstrapScript.Replace('__PRODUCTION_ROOT__', $script:ProductionRoot)
     $bootstrapScript = $bootstrapScript.Replace('__STATE_DIRECTORY__', $script:StateDirectory)
     $bootstrapScript = $bootstrapScript.Replace('__BACKUP_DIRECTORY__', $script:BackupDirectory)
+    $bootstrapScript = $bootstrapScript.Replace('__PUBLIC_PORT__', [string]$script:PublicPort)
+    $bootstrapScript = $bootstrapScript.Replace('__BACKEND_PORT__', [string]$script:BackendPort)
+    $bootstrapScript = $bootstrapScript.Replace('__FRONTEND_PORT__', [string]$script:FrontendPort)
+    $bootstrapScript = $bootstrapScript.Replace('__ALLOWED_ORIGINS__', $script:AllowedOrigins)
     $bootstrapScript = $bootstrapScript.Replace('__EXPECTED_REMOTE_URL__', $script:ExpectedRemoteUrl)
     $bootstrapScript = $bootstrapScript.Replace('__EXPECTED_SHA__', $ExpectedCommit)
     $bootstrapScript = $bootstrapScript.Replace('__RECOVERY_ARGUMENT__', $recoveryArgument)
@@ -506,6 +536,7 @@ exit "$deploy_exit_code"
     $script:DeploymentPhase = 'production-deploy'
     $script:WebRemoteMutationStarted = $true
     & $script:SshPath -T -i $script:SshKey `
+        -p $script:SshPort `
         -o IdentitiesOnly=yes `
         -o StrictHostKeyChecking=yes `
         -o "HostKeyAlias=$script:HostKeyAlias" `
@@ -524,13 +555,13 @@ exit "$deploy_exit_code"
     Assert-ProductionState -State $deployedState -ExpectedStatus 'DEPLOYED' -ExpectedVerification 'pending' -ExpectedSha $ExpectedCommit
 
     Write-DeploymentMessage ''
-    Write-DeploymentMessage 'Deployment completed its technical checks. Perform Browser Acceptance manually at:'
+    Write-DeploymentMessage 'Deployment completed its technical checks. The management center will check website availability at:'
     Write-DeploymentMessage $script:SiteUrl
     $acceptance = Read-DeploymentAuthorization -Kind 'browser-acceptance' `
-        -Message "After Browser Acceptance passes at $script:SiteUrl, type PASS to continue" `
+        -Message "After the automated website availability check passes at $script:SiteUrl, continue" `
         -ExpectedValue 'PASS'
     if ($acceptance -cne 'PASS') {
-        throw 'Browser Acceptance was not confirmed with PASS; remote confirmation was not called.'
+        throw 'Automated website availability was not confirmed; remote confirmation was not called.'
     }
 
     if ($WebControl) {
@@ -541,8 +572,9 @@ exit "$deploy_exit_code"
         if ($remoteConfirmation -cne 'CONFIRM') {
             throw 'Production confirmation was not explicitly authorized.'
         }
-        $confirmCommand = "cd $script:ProductionRoot && printf '%s\n' CONFIRM | exec bash $script:ProductionRoot/deploy/confirm.sh"
+        $confirmCommand = "cd '$script:ProductionRoot' && printf '%s\n' CONFIRM | STATE_DIR='$script:StateDirectory' exec bash '$script:ProductionRoot/deploy/confirm.sh'"
         & $script:SshPath -T -i $script:SshKey `
+            -p $script:SshPort `
             -o IdentitiesOnly=yes `
             -o StrictHostKeyChecking=yes `
             -o "HostKeyAlias=$script:HostKeyAlias" `
@@ -554,9 +586,10 @@ exit "$deploy_exit_code"
             $script:SshTarget $confirmCommand
     } else {
         $script:DeploymentPhase = 'production-confirmation'
-        $confirmCommand = "cd $script:ProductionRoot && exec bash $script:ProductionRoot/deploy/confirm.sh"
+        $confirmCommand = "cd '$script:ProductionRoot' && STATE_DIR='$script:StateDirectory' exec bash '$script:ProductionRoot/deploy/confirm.sh'"
         Write-DeploymentMessage "Starting the existing Production confirmation script. It will request the separate remote input 'CONFIRM'."
         & $script:SshPath -tt -i $script:SshKey `
+            -p $script:SshPort `
             -o IdentitiesOnly=yes `
             -o StrictHostKeyChecking=yes `
             -o "HostKeyAlias=$script:HostKeyAlias" `

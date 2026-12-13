@@ -5,7 +5,7 @@ path_is_within_or_equal() {
 }
 
 validate_state_path() {
-  local project_root="$1" state_dir="$2" project_real state_real
+  local project_root="$1" state_dir="$2" project_real state_real user_home
 
   if [[ "${state_dir}" != /* || -L "${state_dir}" ]]; then
     echo '[deploy safety ERROR] State path must be an absolute path and must not be a symbolic link.' >&2
@@ -17,7 +17,8 @@ validate_state_path() {
   fi
   project_real="$(realpath -m -- "${project_root}")" || return 1
   state_real="$(realpath -m -- "${state_dir}")" || return 1
-  if [[ "${state_real}" == / || "${state_real}" == /home || "${state_real}" == /home/zhe ]]; then
+  user_home="$(realpath -m -- "${HOME:-/nonexistent}")" || return 1
+  if [[ "${state_real}" == / || "${state_real}" == /home || "${state_real}" == "${user_home}" ]]; then
     echo '[deploy safety ERROR] State path must be a private subdirectory, not a filesystem or home directory.' >&2
     return 1
   fi
@@ -33,7 +34,7 @@ validate_state_path() {
 
 validate_install_paths() {
   local project_root="$1" backup_dir="$2" state_dir="$3"
-  local project_real backup_real
+  local project_real backup_real user_home
 
   if [[ -L "${backup_dir}" || -L "${state_dir}" ]]; then
     echo '[deploy safety ERROR] Backup and state paths must not be symbolic links.' >&2
@@ -45,8 +46,9 @@ validate_install_paths() {
   fi
   project_real="$(realpath -m -- "${project_root}")" || return 1
   backup_real="$(realpath -m -- "${backup_dir}")" || return 1
+  user_home="$(realpath -m -- "${HOME:-/nonexistent}")" || return 1
   if [[ "${backup_dir}" != /* || "${backup_real}" == / ||
-        "${backup_real}" == /home || "${backup_real}" == /home/zhe ]]; then
+        "${backup_real}" == /home || "${backup_real}" == "${user_home}" ]]; then
     echo '[deploy safety ERROR] Backup path must be an absolute private subdirectory, not a filesystem or home directory.' >&2
     return 1
   fi

@@ -37,6 +37,31 @@ function sendJson(response, statusCode, value) {
   response.end(JSON.stringify(value));
 }
 
+function sendBackupDownload(response, artifact) {
+  response.writeHead(200, {
+    'Content-Type': 'application/gzip',
+    'Content-Length': artifact.size,
+    'Content-Disposition': `attachment; filename="${artifact.name}"`,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  const stream = fs.createReadStream(artifact.path);
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { await fs.promises.rm(artifact.directory, { recursive: true, force: true }); }
+    catch (error) { console.error(`無法清理暫存備份下載檔：${safeText(error.message)}`); }
+  };
+  stream.once('error', (error) => {
+    console.error(`讀取暫存備份下載檔失敗：${safeText(error.message)}`);
+    response.destroy();
+  });
+  stream.once('close', cleanup);
+  response.once('close', () => stream.destroy());
+  stream.pipe(response);
+}
+
 async function readJsonBody(request, maxBytes = 8192) {
   const chunks = [];
   let total = 0;
@@ -97,6 +122,13 @@ function createServer({ host = HOST, port = PORT, operations = new OperationsMan
             removedHosts: operations.listRemovedHosts(),
           });
         }
+        if (request.method === 'GET' && pathname === '/api/settings') {
+          return sendJson(response, 200, operations.getSettings());
+        }
+        if (request.method === 'POST' && pathname === '/api/settings') {
+          const body = await readJsonBody(request);
+          return sendJson(response, 200, await operations.updateSettings(body));
+        }
         const hostSettingsRoute = /^\/api\/hosts\/(mvp|pets|pets-2)\/(update|remove|restore)$/.exec(pathname);
         if (request.method === 'POST' && hostSettingsRoute) {
           const [, hostId, action] = hostSettingsRoute;
@@ -117,6 +149,16 @@ function createServer({ host = HOST, port = PORT, operations = new OperationsMan
           const hostId = parsedUrl.searchParams.get('hostId') || 'mvp';
           if (!validHostId(hostId)) return sendJson(response, 400, { error: '所選主機設定無效。' });
           return sendJson(response, 200, await operations.getSshKeyStatus(hostId));
+        }
+        if (request.method === 'GET' && pathname === '/api/ssh-agent') {
+          const hostId = parsedUrl.searchParams.get('hostId') || 'mvp';
+          if (!validHostId(hostId)) return sendJson(response, 400, { error: '所選主機設定無效。' });
+          return sendJson(response, 200, await operations.getSshAgentStatus(hostId));
+        }
+        if (request.method === 'POST' && pathname === '/api/ssh-agent/start') {
+          const body = await readJsonBody(request);
+          if (!validHostId(body.hostId)) return sendJson(response, 400, { error: '所選主機設定無效。' });
+          return sendJson(response, 200, await operations.startSshAgentAndLoadKey(body.hostId || 'mvp'));
         }
         if (request.method === 'POST' && pathname === '/api/ssh/key/rotate') {
           const body = await readJsonBody(request);
@@ -143,6 +185,36 @@ function createServer({ host = HOST, port = PORT, operations = new OperationsMan
         if (request.method === 'GET' && pathname === '/api/status/local') {
           return sendJson(response, 200, await operations.getLocalStatus());
         }
+        if (request.method === 'GET' && pathname === '/api/releases') {
+          return sendJson(response, 200, {
+            releases: await operations.getReleaseTags(),
+            status: await operations.getLocalStatus(),
+          });
+        }
+        if (request.method === 'POST' && pathname === '/api/releases') {
+          const body = await readJsonBody(request);
+          if (typeof body.tag !== 'string' || body.tag.length > 32 ||
+              typeof body.expectedHead !== 'string') {
+            return sendJson(response, 400, { error: '版本標籤資料或確認內容無效；未執行發布。' });
+          }
+          return sendJson(response, 200, await operations.publishReleaseTag(body.tag, body.expectedHead));
+        }
+        if (request.method === 'GET' && pathname === '/api/services') {
+          const hostId = parsedUrl.searchParams.get('hostId') || 'mvp';
+          if (!validHostId(hostId)) return sendJson(response, 400, { error: '所選主機設定無效。' });
+          return sendJson(response, 200, await operations.getServiceStatus(hostId));
+        }
+        if (request.method === 'GET' && pathname === '/api/services/logs') {
+          const hostId = parsedUrl.searchParams.get('hostId') || 'mvp';
+          const service = parsedUrl.searchParams.get('service');
+          if (!validHostId(hostId) || typeof service !== 'string' || service.length > 64) {
+            return sendJson(response, 400, { error: '主機或服務名稱無效。' });
+          }
+          if (!['mysql.service', 'pets-backend.service', 'pets-frontend.service', 'nginx.service'].includes(service)) {
+            return sendJson(response, 400, { error: '服務名稱不在 Pets 允許清單中。' });
+          }
+          return sendJson(response, 200, await operations.getServiceLogs(hostId, service));
+        }
         if (request.method === 'GET' && pathname === '/api/git/changes') {
           return sendJson(response, 200, await operations.getGitChanges());
         }
@@ -157,82 +229,42 @@ function createServer({ host = HOST, port = PORT, operations = new OperationsMan
         if (request.method === 'POST' && pathname === '/api/git/commit-all') {
           const body = await readJsonBody(request, 1024 * 1024);
           if (!Array.isArray(body.expectedFiles) || body.expectedFiles.length > 500 ||
-              typeof body.message !== 'string' || typeof body.expectedHead !== 'string' || body.confirmation !== 'COMMIT') {
+              typeof body.message !== 'string' || typeof body.expectedHead !== 'string') {
             return sendJson(response, 400, { error: '提交資料或確認內容無效，未執行提交。' });
           }
           return sendJson(response, 200, await operations.commitAll(
-            body.expectedHead, body.expectedFiles, body.message, body.confirmation,
+            body.expectedHead, body.expectedFiles, body.message,
           ));
-        }
-        if (request.method === 'POST' && pathname === '/api/status/production') {
-          const body = await readJsonBody(request);
-          if (!validHostId(body.hostId) || typeof body.username !== 'string' ||
-              !/^[A-Za-z0-9._-]{1,64}$/.test(body.username) ||
-              typeof body.password !== 'string' || body.password.length < 1 || body.password.length > 1024) {
-            return sendJson(response, 400, { error: '請輸入有效的 Production 帳號與密碼。' });
-          }
-          const credentials = { username: body.username, password: body.password };
-          try {
-            return sendJson(response, 200, await operations.getProductionStatus(credentials, body.hostId));
-          } finally {
-            credentials.password = '';
-          }
-        }
-        if (request.method === 'POST' && pathname === '/api/backups') {
-          const body = await readJsonBody(request);
-          if (!validHostId(body.hostId) || typeof body.username !== 'string' ||
-              !/^[A-Za-z0-9._-]{1,64}$/.test(body.username) ||
-              typeof body.password !== 'string' || body.password.length < 1 || body.password.length > 1024) {
-            return sendJson(response, 400, { error: '請輸入有效的 Production 帳號與密碼。' });
-          }
-          const credentials = { username: body.username, password: body.password };
-          try {
-            return sendJson(response, 200, await operations.listBackups(credentials, body.hostId));
-          } finally {
-            credentials.password = '';
-          }
-        }
-        if (request.method === 'POST' && pathname === '/api/backups/verify') {
-          const body = await readJsonBody(request);
-          if (!validHostId(body.hostId) || typeof body.username !== 'string' ||
-              !/^[A-Za-z0-9._-]{1,64}$/.test(body.username) ||
-              typeof body.password !== 'string' || body.password.length < 1 || body.password.length > 1024 ||
-              typeof body.backupName !== 'string' || !SAFE_BACKUP_NAME.test(body.backupName)) {
-            return sendJson(response, 400, { error: '帳號、密碼或備份檔名無效；未執行檢查。' });
-          }
-          const credentials = { username: body.username, password: body.password };
-          try {
-            return sendJson(response, 200, await operations.verifyBackupArtifact(
-              credentials, body.backupName, body.hostId,
-            ));
-          } finally {
-            credentials.password = '';
-          }
         }
         if (request.method === 'GET' && pathname === '/api/backups') {
           const hostId = parsedUrl.searchParams.get('hostId') || undefined;
           if (!validHostId(hostId)) return sendJson(response, 400, { error: '目標主機設定無效。' });
-          return sendJson(response, 200, await operations.listBackups(undefined, hostId));
+          return sendJson(response, 200, await operations.listBackups(hostId));
+        }
+        if (request.method === 'GET' && pathname === '/api/backups/download') {
+          const hostId = parsedUrl.searchParams.get('hostId') || 'mvp';
+          const backupName = parsedUrl.searchParams.get('name');
+          if (!validHostId(hostId) || typeof backupName !== 'string' || !SAFE_BACKUP_NAME.test(backupName)) {
+            return sendJson(response, 400, { error: '主機設定或備份檔名無效；未下載資料。' });
+          }
+          sendBackupDownload(response, await operations.downloadBackupArtifact(hostId, backupName));
+          return;
         }
         if (request.method === 'POST' && pathname === '/api/operations') {
           const body = await readJsonBody(request);
-          if (!['backup', 'bootstrap', 'deploy', 'restore'].includes(body.kind)) {
+          if (!['backup', 'bootstrap', 'deploy', 'restore', 'service-control'].includes(body.kind)) {
             return sendJson(response, 400, { error: '不支援的操作。' });
           }
           if (!validHostId(body.hostId)) {
             return sendJson(response, 400, { error: '目標主機設定無效；未執行操作。' });
           }
-          if (body.kind === 'backup' && body.confirmation !== 'BACKUP') {
-            return sendJson(response, 400, { error: '備份確認文字不符，未執行操作。' });
+          if (body.kind === 'deploy' && body.releaseTag !== undefined &&
+              (typeof body.releaseTag !== 'string' || body.releaseTag.length > 32)) {
+            return sendJson(response, 400, { error: '部署版本標籤無效；未執行操作。' });
           }
-          if (body.kind === 'backup' && (!body.credentials || typeof body.credentials.username !== 'string' ||
-              !/^[A-Za-z0-9._-]{1,64}$/.test(body.credentials.username) ||
-              typeof body.credentials.password !== 'string' ||
-              body.credentials.password.length < 1 || body.credentials.password.length > 1024)) {
-            return sendJson(response, 400, { error: '請輸入有效的 Production 帳號與密碼，未執行備份。' });
-          }
-          if (body.kind === 'deploy' && body.confirmation !== 'DEPLOY') {
-            return sendJson(response, 400, { error: '部署確認文字不符，未執行操作。' });
+          if (body.kind === 'service-control' &&
+              (!['start', 'restart', 'stop'].includes(body.action))) {
+            return sendJson(response, 400, { error: 'Pets 服務操作無效；未執行操作。' });
           }
           if (body.kind === 'bootstrap' &&
               (body.confirmation !== 'BOOTSTRAP' || typeof body.sudoPassword !== 'string' ||
@@ -244,23 +276,15 @@ function createServer({ host = HOST, port = PORT, operations = new OperationsMan
                body.runtimeConfirmed !== true || body.githubReadConfirmed !== true)) {
             return sendJson(response, 400, { error: '首次建置資料無效；需完成版本相容與 GitHub 讀取方式確認，並提供有效的管理者帳密。' });
           }
-          if (body.kind === 'restore' && (!SAFE_BACKUP_NAME.test(String(body.backupName || '')) ||
-              body.servicesStopped !== true || body.confirmation !== 'RESTORE')) {
-            return sendJson(response, 400, { error: '還原備份或人工確認無效，未執行操作。' });
+          if (body.kind === 'restore' && !SAFE_BACKUP_NAME.test(String(body.backupName || ''))) {
+            return sendJson(response, 400, { error: '備份檔名無效；未執行還原。' });
           }
           return sendJson(response, 202, await operations.startOperation(body.kind, body));
         }
-        const operationRoute = /^\/api\/operations\/([0-9a-f-]{36})(?:\/(confirm|cancel))?$/.exec(pathname);
-        if (operationRoute && request.method === 'GET' && !operationRoute[2]) {
+        const operationRoute = /^\/api\/operations\/([0-9a-f-]{36})$/.exec(pathname);
+        if (operationRoute && request.method === 'GET') {
           const operation = operations.getOperation(operationRoute[1]);
           return operation ? sendJson(response, 200, operation) : sendJson(response, 404, { error: '找不到此操作。' });
-        }
-        if (operationRoute && request.method === 'POST' && operationRoute[2] === 'confirm') {
-          const body = await readJsonBody(request);
-          return sendJson(response, 200, await operations.submitConfirmation(operationRoute[1], body.value));
-        }
-        if (operationRoute && request.method === 'POST' && operationRoute[2] === 'cancel') {
-          return sendJson(response, 200, await operations.cancelAtPrompt(operationRoute[1]));
         }
         if (request.method !== 'GET' && request.method !== 'POST') {
           response.setHeader('Allow', 'GET, POST');
@@ -328,18 +352,19 @@ function openBrowser(url) {
   });
 }
 
-function start({ host = HOST, port = PORT, openBrowserFunction = openBrowser } = {}) {
-  const server = createServer({ host, port });
+function start({ host = HOST, port, openBrowserFunction = openBrowser, operations = new OperationsManager() } = {}) {
+  const listenPort = port === undefined ? operations.getSettings().managerPort : port;
+  const server = createServer({ host, port: listenPort, operations });
   server.once('error', (error) => {
     if (error.code === 'EADDRINUSE') {
-      console.error(`本機連接埠 ${port} 已被使用。請關閉占用該連接埠的程式後，再重新啟動管理中心。`);
+      console.error(`本機連接埠 ${listenPort} 已被使用。請關閉占用該連接埠的程式後，再重新啟動管理中心。`);
     } else {
       console.error(`本機服務啟動失敗：${error.message}`);
     }
     process.exitCode = 1;
   });
-  server.listen(port, host, () => {
-    const url = `http://${host}:${port}/`;
+  server.listen(listenPort, host, () => {
+    const url = `http://${host}:${listenPort}/`;
     console.log(`寵物3.0管理中心已啟動：${url}`);
     console.log('關閉此命令視窗即可停止本機服務。');
     openBrowserFunction(url);

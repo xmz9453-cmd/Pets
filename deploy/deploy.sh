@@ -28,6 +28,38 @@ source "${DEPLOY_DIR}/lib/state.sh"
 source "${DEPLOY_DIR}/lib/install-paths.sh"
 BACKUP_DIR="${BACKUP_DIR:-/home/zhe/pets-backups}"
 STATE_DIR="${STATE_DIR:-/home/zhe/pets-deploy-state}"
+PUBLIC_PORT="${PETS_DEPLOY_PUBLIC_PORT:-${PETS_PUBLIC_PORT:-80}}"
+BACKEND_PORT="${PETS_DEPLOY_BACKEND_PORT:-${PETS_BACKEND_PORT:-3001}}"
+FRONTEND_PORT="${PETS_DEPLOY_FRONTEND_PORT:-${PETS_FRONTEND_PORT:-3000}}"
+ALLOWED_ORIGINS="${PETS_DEPLOY_ALLOWED_ORIGINS:-${PETS_ALLOWED_ORIGINS:-http://175.183.34.91}}"
+for port in "${PUBLIC_PORT}" "${BACKEND_PORT}" "${FRONTEND_PORT}"; do
+  if [[ ! "${port}" =~ ^[0-9]{1,5}$ ]] || (( 10#${port} < 1 || 10#${port} > 65535 )); then
+    echo "[deploy.sh ERROR] A Pets service port is invalid." >&2
+    exit 2
+  fi
+done
+PUBLIC_PORT="$((10#${PUBLIC_PORT}))"
+BACKEND_PORT="$((10#${BACKEND_PORT}))"
+FRONTEND_PORT="$((10#${FRONTEND_PORT}))"
+valid_allowed_origins() {
+  local origin authority origin_port
+  local -a origins
+  [[ "${#ALLOWED_ORIGINS}" -le 9600 &&
+     "${ALLOWED_ORIGINS}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(,https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?)*$ ]] || return 1
+  IFS=',' read -r -a origins <<< "${ALLOWED_ORIGINS}"
+  [[ "${#origins[@]}" -le 32 ]] || return 1
+  for origin in "${origins[@]}"; do
+    authority="${origin#*://}"
+    if [[ "${authority}" == *:* ]]; then
+      origin_port="${authority##*:}"
+      [[ "${origin_port}" =~ ^[0-9]{1,5}$ ]] && (( 10#${origin_port} >= 1 && 10#${origin_port} <= 65535 )) || return 1
+    fi
+  done
+}
+if [[ "${BACKEND_PORT}" == "${FRONTEND_PORT}" ]] || ! valid_allowed_origins; then
+  echo "[deploy.sh ERROR] Pets runtime settings are invalid." >&2
+  exit 2
+fi
 if ! validate_install_paths "${PROJECT_ROOT}" "${BACKUP_DIR}" "${STATE_DIR}"; then
   exit 1
 fi
@@ -288,6 +320,11 @@ check_http_with_retry() {
 
 # 12. Service Restart
 echo "[Step 9/11] Restarting Application Services (pets-backend & pets-frontend)..."
+if ! sudo -n /usr/local/sbin/pets-apply-runtime-settings \
+  "${PUBLIC_PORT}" "${BACKEND_PORT}" "${FRONTEND_PORT}" "${ALLOWED_ORIGINS}"; then
+  echo "[deploy.sh ERROR] Runtime settings were not applied; update the Pets service-control permissions before deploying." >&2
+  exit 1
+fi
 sudo systemctl restart pets-backend.service
 sudo systemctl restart pets-frontend.service
 echo "[Step 9/11 PASS] Services restarted."
@@ -302,11 +339,11 @@ if ! systemctl is-active --quiet pets-backend.service; then
 fi
 
 echo " 2/5 Checking Backend HTTP Health Endpoint (/api/health & /api/health/database)..."
-if ! check_http_with_retry "http://127.0.0.1:3001/api/health"; then
+if ! check_http_with_retry "http://127.0.0.1:${BACKEND_PORT}/api/health"; then
   echo "[deploy.sh ERROR] Backend HTTP /api/health check failed!" >&2
   exit 1
 fi
-if ! check_http_with_retry "http://127.0.0.1:3001/api/health/database"; then
+if ! check_http_with_retry "http://127.0.0.1:${BACKEND_PORT}/api/health/database"; then
   echo "[deploy.sh ERROR] Backend Database HTTP /api/health/database check failed!" >&2
   exit 1
 fi
@@ -317,14 +354,14 @@ if ! systemctl is-active --quiet pets-frontend.service; then
   exit 1
 fi
 
-echo " 4/5 Checking Frontend HTTP Response (http://127.0.0.1:3000/)..."
-if ! check_http_with_retry "http://127.0.0.1:3000/"; then
-  echo "[deploy.sh ERROR] Frontend direct HTTP check (http://127.0.0.1:3000/) failed!" >&2
+echo " 4/5 Checking Frontend HTTP Response (http://127.0.0.1:${FRONTEND_PORT}/)..."
+if ! check_http_with_retry "http://127.0.0.1:${FRONTEND_PORT}/"; then
+  echo "[deploy.sh ERROR] Frontend direct HTTP check failed!" >&2
   exit 1
 fi
 
-echo " 5/5 Checking Nginx Reverse Proxy HTTP Endpoint (http://127.0.0.1/)..."
-if ! check_http_with_retry "http://127.0.0.1/"; then
+echo " 5/5 Checking Nginx Reverse Proxy HTTP Endpoint (http://127.0.0.1:${PUBLIC_PORT}/)..."
+if ! check_http_with_retry "http://127.0.0.1:${PUBLIC_PORT}/"; then
   echo "[deploy.sh ERROR] Nginx Reverse Proxy HTTP check (http://127.0.0.1/) failed!" >&2
   exit 1
 fi

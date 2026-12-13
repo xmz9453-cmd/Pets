@@ -24,12 +24,13 @@ const portalBackgroundsRoutes = require('./routes/portal-backgrounds.routes');
 const portalSettingsRoutes = require('./routes/portal-settings.routes');
 const { errorHandler } = require('./middleware/error-handler');
 const { requestContext } = require('./utils/shop-context');
+const { config } = require('./config/env');
 
 const app = express();
 
 app.use(requestContext);
 app.use(cors({
-  origin: true,
+  origin: config.corsAllowedOrigins.length ? config.corsAllowedOrigins : true,
   credentials: true,
 }));
 app.use('/api/public/onboardings/:token/submit', express.json({ limit: '2mb' }));

@@ -13,146 +13,132 @@
 <body>
   <main class="shell">
     <header class="topbar">
-      <a class="brand" href="/" aria-label="寵物3.0 管理中心首頁">
+      <a class="brand" href="/" data-navigate="home" aria-label="寵物管理中心首頁">
         <span class="brand-mark" aria-hidden="true">P</span>
-        <span>寵物<span class="brand-light">3.0</span></span>
+        <span>寵物<span class="brand-light">MVP</span></span>
       </a>
-      <span class="local-tag"><span class="local-dot"></span>僅限本機使用</span>
+      <span class="local-tag"><span class="local-dot"></span><span id="service-status">本機管理中心運作中</span> · <span id="current-host-label">載入主機…</span></span>
     </header>
 
-    <section class="intro" aria-labelledby="page-title">
-      <p class="eyebrow">OPERATIONS CENTER</p>
-      <h1 id="page-title">寵物3.0 <span>管理中心</span></h1>
-      <p class="intro-copy">查看專案與正式環境狀態，並在確認後執行管理工作。</p>
-    </section>
-
-    <section class="service-panel" aria-label="本機服務狀態">
-      <div class="service-icon" aria-hidden="true"><span></span></div>
-      <div class="service-copy">
-        <p class="service-label">本機服務</p>
-        <p class="service-value" id="service-status">管理中心已連線</p>
-      </div>
-      <label class="host-selector-label" for="host-profile">Pets 操作主機
-        <select id="host-profile" aria-label="選擇操作主機"></select>
-      </label>
-      <button id="trust-host" class="secondary-button" type="button">核對／更新主機指紋</button>
-      <button id="refresh-status" class="secondary-button service-query-button" type="button">查詢所選主機</button>
-      <span class="service-badge"><span class="pulse"></span>本機服務運作中</span>
-    </section>
-
-    <section class="host-admin" aria-label="Pets 主機與 SSH 金鑰管理">
-      <div>
-        <p class="eyebrow">HOST &amp; SSH KEY</p>
-        <h2>主機設定與登入金鑰</h2>
-        <p class="host-admin-help">可調整固定 Pets 主機的名稱、IP／網域、SSH 帳號與網址；更換 IP／網域後必須重新核對主機指紋。此處不會新增其他系統。</p>
-      </div>
-      <div class="host-admin-actions">
-        <button id="edit-host" class="secondary-button" type="button">編輯所選主機</button>
-        <button id="remove-host" class="secondary-button" type="button">移除此主機</button>
-        <label class="host-selector-label" for="removed-host-profile">還原預設主機
-          <select id="removed-host-profile" aria-label="選擇要還原的預設主機"></select>
-        </label>
-        <button id="restore-host" class="secondary-button" type="button">還原</button>
-      </div>
-      <div class="ssh-key-controls">
-        <div>
-          <strong>Windows SSH 私鑰</strong>
-          <p id="ssh-key-status" class="host-admin-help">正在檢查本機金鑰…</p>
-        </div>
-        <button id="rotate-ssh-key" class="secondary-button" type="button">設定／輪替 SSH 金鑰</button>
+    <section class="home-view" id="home-page" aria-labelledby="home-title">
+      <p class="eyebrow">PETS · LOCAL RELEASE MANAGER</p>
+      <h1 id="home-title">管理中心</h1>
+      <p class="intro-copy">選擇要處理的工作，操作結果會留在各自的功能頁。</p>
+      <div class="feature-grid">
+        <button class="feature-card" type="button" data-navigate="worktree">
+          <span class="feature-number">01</span><strong>整理工作樹</strong><span>檢查修改、提交並推送至 GitHub</span><span class="feature-meta" id="home-worktree-meta">檢查變更 <b>→</b></span>
+        </button>
+        <button class="feature-card" type="button" data-navigate="releases">
+          <span class="feature-number">02</span><strong>建立版本標籤</strong><span>建立 GitHub Pets 發布版本</span><span class="feature-meta" id="home-release-meta">讀取版本標籤 <b>→</b></span>
+        </button>
+        <button class="feature-card" type="button" data-navigate="deploy">
+          <span class="feature-number">03</span><strong>部署版本</strong><span>沿用 Pets Production 部署與驗收檢查</span><span class="feature-meta" id="home-deploy-meta">選擇已發布版本 <b>→</b></span>
+        </button>
+        <button class="feature-card" type="button" data-navigate="services">
+          <span class="feature-number">04</span><strong>Ubuntu 維護</strong><span>查看 Pets 服務狀態與日誌</span><span class="feature-meta">狀態、日誌與重新啟動 <b>→</b></span>
+        </button>
+        <button class="feature-card" type="button" data-navigate="backups">
+          <span class="feature-number">05</span><strong>備份與還原</strong><span>管理資料庫與寵物系統檔案備份</span><span class="feature-meta" id="home-backup-meta">查看 Production 備份 <b>→</b></span>
+        </button>
+        <button class="feature-card" type="button" data-navigate="settings">
+          <span class="feature-number">06</span><strong>系統設定</strong><span>管理 Pets 主機、SSH 信任與網站網址</span><span class="feature-meta" id="home-settings-meta">載入連線設定 <b>→</b></span>
+        </button>
       </div>
     </section>
 
-    <section class="tools-section" aria-labelledby="tools-title">
-      <div class="section-heading">
-        <div>
-          <p class="eyebrow">TOOLS</p>
-          <h2 id="tools-title">管理工具</h2>
-        </div>
-        <span class="tool-count">05 項工具</span>
-      </div>
-
-      <section class="status-grid" aria-label="專案及正式環境狀態">
-        <article class="status-card">
-          <div class="status-card-heading"><h3>本機專案</h3><span id="local-status-badge" class="mini-badge">尚未查詢</span></div>
-          <dl>
-            <div><dt>分支</dt><dd id="local-branch">尚未查詢</dd></div>
-            <div><dt>工作目錄</dt><dd id="local-worktree">尚未查詢</dd></div>
-            <div><dt>本機 SHA</dt><dd id="local-head" class="mono">尚未查詢</dd></div>
-            <div><dt>GitHub SHA</dt><dd id="github-master" class="mono">尚未查詢</dd></div>
-          </dl>
-        </article>
-        <article class="status-card">
-          <div class="status-card-heading"><h3>Production 部署</h3><span id="production-status-badge" class="mini-badge">尚未查詢</span></div>
-          <dl>
-            <div><dt>部署狀態</dt><dd id="production-status">尚未查詢</dd></div>
-            <div><dt>Production 目前程式 SHA</dt><dd id="production-commit" class="mono">尚未查詢</dd></div>
-            <div><dt>最近部署紀錄 SHA</dt><dd id="production-record-commit" class="mono">尚未查詢</dd></div>
-            <div><dt>驗收時間</dt><dd id="production-time">尚未查詢</dd></div>
-          </dl>
-        </article>
-      </section>
-      <div class="status-actions"><span id="status-message" role="status">選擇主機後，點選「查詢所選主機」更新部署狀態。</span></div>
-
-      <section class="review-card" aria-labelledby="review-title">
-        <div class="section-heading">
-          <div><p class="eyebrow">LOCAL CHANGES</p><h2 id="review-title">本機 Git 提交</h2></div>
-          <button id="load-changes" class="secondary-button" type="button">載入變更</button>
-        </div>
-        <p class="review-help">一次將可提交的本機修改建立成 Git 提交。這不會上傳 GitHub，也不會更新 Production；你可以先查看各檔案差異。</p>
+    <section class="manager-page" id="page-worktree" hidden>
+      <header class="page-heading"><button class="back-button" type="button" data-navigate="home">← 所有功能</button><div><p class="eyebrow">LOCAL WORKTREE</p><h1>整理工作樹</h1><p class="intro-copy">檢查本機修改、查看差異，並提交及推送至 Pets GitHub master。</p></div></header>
+      <section class="feature-panel" aria-labelledby="worktree-title">
+        <div class="panel-heading"><div><h2 id="worktree-title">本機修改</h2><p class="panel-copy">固定發布流程：全選可提交的修改並推送 master → 建立版本標籤 → 部署。請先查看差異；憑證與受保護檔案會排除。</p></div><div class="panel-actions"><button id="load-changes" class="secondary-button" type="button">重新檢查</button></div></div>
+        <dl class="summary-row"><div><dt>專案</dt><dd id="settings-project-root">載入中</dd></div><div><dt>分支</dt><dd id="worktree-branch">master</dd></div><div><dt>目前提交</dt><dd id="worktree-head" class="mono">尚未查詢</dd></div><div><dt>相對 GitHub master</dt><dd id="worktree-sync">尚未查詢</dd></div></dl>
         <p id="changes-summary" class="review-summary" role="status">尚未載入變更。</p>
         <div id="change-list" class="change-list" aria-label="本機變更檔案"></div>
-        <div class="review-commit">
-          <label for="commit-message">提交說明<input id="commit-message" type="text" maxlength="200" placeholder="簡短說明這次修改"></label>
-          <button id="commit-selected" class="primary-button" type="button" disabled>提交全部可提交變更</button>
-        </div>
+        <div class="review-commit"><label for="commit-message">Commit 訊息<input id="commit-message" type="text" maxlength="200" placeholder="描述這次修改"></label><button id="commit-selected" class="primary-button" type="button" disabled>提交所選檔案並推送 master</button></div>
       </section>
+    </section>
 
-      <div class="tool-grid">
-        <article class="tool-card" data-feature="bootstrap">
-          <div class="card-top"><span class="tool-icon icon-update" aria-hidden="true">＋</span><span class="status-pill enabled-pill">僅限新主機</span></div>
-          <h3>首次建置 Ubuntu</h3>
-          <p>安裝網站執行環境、資料庫、Nginx 與服務，再部署目前 master。</p>
-          <button class="card-action" type="button" data-action="bootstrap">建置所選新主機 <span aria-hidden="true">→</span></button>
-        </article>
-        <article class="tool-card" data-feature="update">
-          <div class="card-top"><span class="tool-icon icon-update" aria-hidden="true">↻</span><span class="status-pill enabled-pill">需確認後執行</span></div>
-          <h3>更新網站</h3>
-          <p>沿用既有部署檢查、授權與人工驗收流程。</p>
-          <button class="card-action" type="button" data-action="deploy">檢查並更新 <span aria-hidden="true">→</span></button>
-        </article>
-        <article class="tool-card" data-feature="backup">
-          <div class="card-top"><span class="tool-icon icon-backup" aria-hidden="true">▤</span><span class="status-pill enabled-pill">需確認後執行</span></div>
-          <h3>建立備份</h3>
-          <p>建立資料庫及合約 PDF 備份，並驗證 checksum。</p>
-          <button class="card-action" type="button" data-action="backup">開始備份 <span aria-hidden="true">→</span></button>
-          <button class="card-action" type="button" data-action="verify-backup">驗證既有備份 <span aria-hidden="true">→</span></button>
-        </article>
-        <article class="tool-card" data-feature="restore">
-          <div class="card-top"><span class="tool-icon icon-restore" aria-hidden="true">↶</span><span class="status-pill enabled-pill">需多重確認</span></div>
-          <h3>還原資料</h3>
-          <p>選擇既有備份；執行前須確認應用服務已停止。</p>
-          <button class="card-action" type="button" data-action="restore">選擇備份 <span aria-hidden="true">→</span></button>
-        </article>
-        <article class="tool-card" data-feature="status">
-          <div class="card-top"><span class="tool-icon icon-status" aria-hidden="true">◷</span><span class="status-pill enabled-pill">唯讀查詢</span></div>
-          <h3>查看狀態</h3>
-          <p>查看本機專案及 Production 部署狀態。</p>
-          <button class="card-action" type="button" data-action="status">更新狀態 <span aria-hidden="true">→</span></button>
-        </article>
-      </div>
+    <section class="manager-page" id="page-releases" hidden>
+      <header class="page-heading"><button class="back-button" type="button" data-navigate="home">← 所有功能</button><div><p class="eyebrow">PUBLISH VERSION</p><h1>建立版本標籤</h1><p class="intro-copy">確認 master 已同步，再建立不可覆寫的 Pets GitHub 版本標籤。</p></div></header>
+      <section class="feature-panel">
+        <div class="panel-heading"><div><h2>發布版本標籤</h2><p class="panel-copy">標籤只會指向已推送至 GitHub 的 master。發布前需整理所有修改並確認工作樹乾淨；Pets 版本使用 vX.Y.Z 格式。</p></div><button id="refresh-releases" class="secondary-button" type="button">同步 GitHub 版本</button></div>
+        <div class="release-current"><strong>目前 GitHub master</strong><span id="release-master-sha" class="mono">尚未查詢</span><span id="release-sync-status" class="mini-badge">尚未查詢</span></div>
+        <label class="form-field" for="release-tag">新版本號<input id="release-tag" type="text" maxlength="32" value="v1.0.0" placeholder="v1.2.3"></label>
+        <button id="publish-release" class="primary-button" type="button">建立並推送版本標籤</button>
+        <p id="release-message" class="inline-message" role="status">尚未載入版本。</p>
+        <div class="release-list-wrap"><h3>已發布的 Pets 版本</h3><ol id="release-list" class="release-list"></ol></div>
+      </section>
+    </section>
+
+    <section class="manager-page" id="page-deploy" hidden>
+      <header class="page-heading"><button class="back-button" type="button" data-navigate="home">← 所有功能</button><div><p class="eyebrow">DEPLOY PETS RELEASE</p><h1>部署版本</h1><p class="intro-copy">選擇已發布的 Pets 版本，透過既有 Production 部署流程更新 Ubuntu。</p></div></header>
+      <section class="feature-panel">
+        <div class="panel-heading"><div><h2>選擇要部署的版本</h2><p class="panel-copy">按一次部署即可自動執行 Ubuntu 預檢、資料庫備份、版本 SHA、技術健康檢查與網站可用性檢查。</p></div><button id="refresh-deploy-releases" class="secondary-button" type="button">重新讀取版本</button></div>
+        <label class="form-field" for="release-select">部署版本<select id="release-select"><option value="">尚未載入版本</option></select></label>
+        <div class="panel-actions"><button id="deploy-release" class="primary-button" type="button" data-action="deploy">備份資料庫並部署</button></div>
+      </section>
+      <p id="status-message" class="inline-message" role="status">選擇 Pets 版本即可開始一鍵部署。</p>
+    </section>
+
+    <section class="manager-page" id="page-services" hidden>
+      <header class="page-heading"><button class="back-button" type="button" data-navigate="home">← 所有功能</button><div><p class="eyebrow">UBUNTU MAINTENANCE</p><h1>Ubuntu 維護</h1><p class="intro-copy">查看 Pets Ubuntu 服務並讀取最近 120 行日誌。</p></div></header>
+      <section class="feature-panel">
+        <div class="panel-heading"><div><h2>服務操作</h2><p class="panel-copy">進入此頁會自動檢查 Pets 服務；控制按鈕只操作 Backend／Frontend，資料庫與 Nginx 僅顯示狀態。</p></div><div class="panel-actions"><button id="load-services" class="secondary-button" type="button">重新檢查狀態</button><button class="secondary-button" type="button" data-service-action="start">啟動</button><button class="secondary-button" type="button" data-service-action="restart">重新啟動</button><button class="secondary-button" type="button" data-service-action="stop">停止</button></div></div>
+        <div id="service-summary" class="service-summary" role="status">尚未查詢服務。</div>
+        <div id="service-list" class="service-grid"></div>
+        <div class="service-log-controls"><label class="form-field" for="service-log-name">要查看日誌的服務<select id="service-log-name"><option value="pets-backend.service">Pets Backend</option><option value="pets-frontend.service">Pets Frontend</option><option value="mysql.service">MySQL</option><option value="nginx.service">Nginx</option></select></label><button id="load-service-logs" class="secondary-button" type="button">讀取日誌</button></div>
+        <pre id="service-logs" class="service-logs" hidden></pre>
+      </section>
+    </section>
+
+    <section class="manager-page" id="page-backups" hidden>
+      <header class="page-heading"><button class="back-button" type="button" data-navigate="home">← 所有功能</button><div><p class="eyebrow">PETS DATABASE &amp; FILE BACKUPS</p><h1>備份與還原</h1><p class="intro-copy">管理 Pets Production 資料庫、合約 PDF 與系統媒體備份。</p></div></header>
+      <section class="feature-panel">
+        <div class="panel-heading"><div><h2>Production 備份</h2><p class="panel-copy">Pets 備份包含 MySQL 資料庫、合約 PDF、品牌與寵物媒體及完整性資訊；不含 Ubuntu 主機、程式碼或系統設定。</p></div><button id="reload-backups" class="secondary-button" type="button">重新整理清單</button></div>
+        <div class="panel-actions"><button class="primary-button" type="button" data-action="backup">建立資料庫備份</button></div>
+        <p id="backup-message" class="inline-message" role="status">尚未載入備份清單。</p>
+        <ol id="backup-list" class="release-list"></ol>
+      </section>
+    </section>
+
+    <section class="manager-page" id="page-settings" hidden>
+      <header class="page-heading"><button class="back-button" type="button" data-navigate="home">← 所有功能</button><div><p class="eyebrow">PETS CONNECTION SETTINGS</p><h1>系統設定</h1><p class="intro-copy">設定 Pets 主機與 SSH 連線；部署帳號、資料路徑和 Production 指紋按 Pets 基準保護。</p></div></header>
+      <section class="feature-panel">
+        <div class="panel-heading"><div><h2>連線與系統設定</h2><p class="panel-copy">直接在本頁修改 PETS 連線與服務參數。IP 或 SSH Port 變更會清除該主機的指紋信任；遠端服務 Port、路徑與允許來源會在下次部署套用。</p></div></div>
+        <label class="form-field host-profile-field" for="host-profile">Pets 操作主機<select id="host-profile" aria-label="選擇操作主機"></select></label>
+        <form id="settings-form" class="settings-form">
+          <div class="settings-grid">
+            <label class="form-field">Ubuntu IP／網域<input id="settings-host-input" name="host" autocomplete="off" required></label>
+            <label class="form-field">SSH 使用者<input id="settings-user-input" name="username" autocomplete="username" required></label>
+            <label class="form-field">SSH Port<input id="settings-ssh-port" name="sshPort" type="number" min="1" max="65535" required></label>
+            <label class="form-field">Pets 遠端專案路徑<input id="settings-remote-project-root" name="projectRoot" autocomplete="off" required></label>
+            <label class="form-field">Windows 私鑰路徑<input id="settings-key-path" name="keyPath" autocomplete="off" spellcheck="false"></label>
+            <label class="form-field">Pets 網站網址<input id="settings-site-url" name="siteUrl" type="url" autocomplete="url" required></label>
+            <label class="form-field">網站公開 Port（Nginx）<input id="settings-public-port" name="publicPort" type="number" min="1" max="65535" required></label>
+            <label class="form-field">Pets Backend Port<input id="settings-backend-port" name="backendPort" type="number" min="1" max="65535" required></label>
+            <label class="form-field">Pets Frontend Port<input id="settings-frontend-port" name="frontendPort" type="number" min="1" max="65535" required></label>
+            <label class="form-field">本機管理中心 Port<input id="settings-manager-port" name="managerPort" type="number" min="1" max="65535" required></label>
+            <label class="form-field settings-wide">允許來源（每行一個網址來源）<textarea id="settings-allowed-origins" name="allowedOrigins" rows="3" spellcheck="false"></textarea></label>
+          </div>
+          <div class="settings-readonly"><strong>本機 Pets 專案目錄</strong><span id="settings-project-root-detail">載入中</span><strong>Production 固定組態</strong><span>服務帳號依 SSH 設定 · MySQL 8.4 · psop_one · pets-backend.service / pets-frontend.service</span></div>
+          <p id="settings-fingerprint-value" class="inline-message" role="status">尚未信任</p>
+          <div class="panel-actions settings-actions"><button id="save-settings" class="primary-button" type="submit">儲存設定</button><button id="trust-host" class="secondary-button" type="button">核對／更新指紋</button><button id="rotate-ssh-key" class="secondary-button" type="button">設定／輪替 SSH 金鑰</button></div>
+        </form>
+        <div class="host-admin-actions"><button id="remove-host" class="secondary-button" type="button">移除此主機設定</button><label class="form-field" for="removed-host-profile">還原預設主機<select id="removed-host-profile" aria-label="選擇要還原的預設主機"></select></label><button id="restore-host" class="secondary-button" type="button">還原</button></div>
+        <p id="ssh-key-status" class="inline-message">正在檢查本機 SSH 私鑰…</p>
+      </section>
+      <section class="feature-panel ssh-agent-panel">
+        <div class="panel-heading"><div><h2>SSH Agent</h2><p class="panel-copy">只載入目前選取的 Pets 主機私鑰。服務設為手動啟動，不會隨 Windows 開機自動啟動，也不會變更上方私鑰路徑；需要口令時會在 PowerShell 視窗中輸入，不會儲存口令。</p><p id="ssh-agent-status" class="inline-message" role="status">正在檢查 Agent…</p></div><div class="panel-actions"><button id="check-ssh-agent" class="secondary-button" type="button">檢查 Agent</button><button id="start-ssh-agent" class="primary-button" type="button">啟動 Agent 並載入私鑰</button></div></div>
+      </section>
+      <section class="feature-panel bootstrap-panel"><div><h2>首次建置新 Ubuntu</h2><p class="panel-copy">僅限 PETS／PETS 2.0 新主機。使用 Pets 的 Node.js 24、MySQL 8.4、Nginx 和既有 systemd 設定；現有 MVP 主機不可重新初始化。</p></div><button class="secondary-button" type="button" data-action="bootstrap">建置所選新主機</button></section>
     </section>
 
     <section class="activity-section" aria-labelledby="activity-title">
-      <div class="section-heading"><div><p class="eyebrow">ACTIVITY</p><h2 id="activity-title">操作進度</h2></div><span id="active-operation-label" class="tool-count">尚無進行中的操作</span></div>
-      <div id="operation-panel" class="operation-panel" role="status" aria-live="polite">已就緒。Production 操作只會在確認後開始；操作進行中請保持啟動視窗開啟。</div>
+      <div class="section-heading"><div><p class="eyebrow">ACTIVITY</p><h2 id="activity-title">操作結果</h2></div><span id="active-operation-label" class="tool-count">尚無進行中的操作</span></div>
+      <div id="operation-panel" class="operation-panel" role="status" aria-live="polite">已就緒。按下功能按鈕即可執行 Pets 操作；操作進行中請保持啟動視窗開啟。</div>
       <ul id="operation-output" class="operation-output" aria-label="操作摘要"></ul>
     </section>
 
-    <footer class="page-footer">
-      <span>寵物3.0 管理中心</span>
-      <span><span class="footer-lock" aria-hidden="true">◆</span> 本機頁面 · 操作前需確認</span>
-    </footer>
+    <footer class="page-footer"><span>寵物 MVP 管理中心</span><span><span class="footer-lock" aria-hidden="true">◆</span>僅本機連線 · 指紋首次核對</span></footer>
   </main>
   <dialog id="confirm-dialog" class="confirm-dialog">
     <form id="confirm-form" method="dialog">

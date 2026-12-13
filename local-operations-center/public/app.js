@@ -13,11 +13,12 @@ const operationOutput = document.querySelector('#operation-output');
 const activeOperationLabel = document.querySelector('#active-operation-label');
 let busy = false;
 let currentOperationId = null;
-let handledPrompt = null;
 let currentChanges = [];
 let hosts = [];
 let removedHosts = [];
 let activeHostId = 'mvp';
+let releases = [];
+let managerPort = 4173;
 
 const changeList = document.querySelector('#change-list');
 const changeSummary = document.querySelector('#changes-summary');
@@ -28,9 +29,13 @@ function selectedHost() {
 }
 
 async function loadHosts() {
-  const result = await api('/api/hosts');
+  const [result, localSettings] = await Promise.all([
+    api('/api/hosts'),
+    api('/api/settings'),
+  ]);
   hosts = result.hosts;
   removedHosts = result.removedHosts;
+  managerPort = localSettings.managerPort;
   const selector = document.querySelector('#host-profile');
   selector.replaceChildren();
   for (const host of hosts) {
@@ -52,17 +57,37 @@ async function loadHosts() {
   document.querySelector('#remove-host').disabled = hosts.length <= 1;
   updateSelectedHost();
   await loadSshKeyStatus();
+  await loadSshAgentStatus();
 }
 
 function updateSelectedHost() {
   const host = selectedHost();
   if (!host) return;
   activeHostId = host.id;
+  document.querySelector('#current-host-label').textContent = `${host.name} · ${host.host}`;
   document.querySelector('#service-status').textContent =
     `${host.name} · ${host.trusted ? '主機指紋已信任' : '尚未信任主機指紋'}`;
   document.querySelector('#status-message').textContent = host.trusted
     ? `目前選擇：${host.name}（${host.host}）。`
     : `目前選擇：${host.name}。請先核對新主機指紋，才能連線。`;
+  document.querySelector('#settings-host-input').value = host.host;
+  document.querySelector('#settings-user-input').value = host.username;
+  document.querySelector('#settings-ssh-port').value = host.sshPort;
+  document.querySelector('#settings-remote-project-root').value = host.projectRoot;
+  document.querySelector('#settings-key-path').value = host.keyPath || '';
+  document.querySelector('#settings-site-url').value = host.siteUrl;
+  document.querySelector('#settings-public-port').value = host.publicPort;
+  document.querySelector('#settings-backend-port').value = host.backendPort;
+  document.querySelector('#settings-frontend-port').value = host.frontendPort;
+  document.querySelector('#settings-manager-port').value = managerPort;
+  document.querySelector('#settings-allowed-origins').value = host.allowedOrigins.join('\n');
+  document.querySelector('#settings-fingerprint-value').textContent = host.fingerprint
+    ? `ED25519 主機指紋：${host.fingerprint}`
+    : '尚未信任；連線前須核對 Ubuntu ED25519 SHA256 指紋。';
+  document.querySelector('#home-settings-meta').replaceChildren(
+    document.createTextNode(`${host.username}@${host.host} `),
+    element('b', '', '→'),
+  );
 }
 
 async function trustSelectedHost() {
@@ -100,32 +125,93 @@ async function loadSshKeyStatus() {
     status.textContent = result.configured
       ? `已設定：${result.path}${result.path.endsWith(`pets3_production-${host.id}`) ? '（此主機專用）' : '（沿用舊版共用私鑰）'}`
       : `尚未建立私鑰；設定時會在 Windows 產生並保護私鑰：${result.path}`;
+    if (!host.keyPath) document.querySelector('#settings-key-path').value = result.path;
   } catch (error) {
     status.textContent = `無法讀取 SSH 金鑰狀態：${error.message}`;
   }
 }
 
-async function editSelectedHost() {
+async function saveSettings(event) {
+  event.preventDefault();
   const host = selectedHost();
-  if (!host) throw new Error('目前沒有可編輯的主機設定。');
-  const answer = await openConfirmation({
-    title: `編輯 ${host.name}`, eyebrow: 'Pets 主機設定',
-    paragraphs: [{ text: '更新 IP／網域會清除已信任的主機指紋，必須重新從 Ubuntu 主控台核對。Pets 部署固定使用 zhe 帳號與既有目錄，這些設定不會在此變更。' }],
-    fields: [
-      { name: 'name', label: '主機名稱', value: host.name },
-      { name: 'host', label: 'IP 位址或網域', value: host.host, placeholder: '192.0.2.10 或 pets.example.com' },
-      { name: 'siteUrl', label: '網站網址', value: host.siteUrl },
-    ],
-    confirmText: '儲存設定',
-    validate: (value) => !value.name.trim() || !value.host.trim() || !value.siteUrl.trim()
-      ? '請完整輸入主機名稱、IP／網域與網址。' : '',
-  });
-  if (!answer) return;
+  if (!host) throw new Error('目前沒有可編輯的 Pets 主機。');
+  const profile = {
+    name: host.name,
+    host: document.querySelector('#settings-host-input').value.trim(),
+    username: document.querySelector('#settings-user-input').value.trim(),
+    sshPort: Number(document.querySelector('#settings-ssh-port').value),
+    projectRoot: document.querySelector('#settings-remote-project-root').value.trim(),
+    keyPath: document.querySelector('#settings-key-path').value.trim(),
+    siteUrl: document.querySelector('#settings-site-url').value.trim(),
+    publicPort: Number(document.querySelector('#settings-public-port').value),
+    backendPort: Number(document.querySelector('#settings-backend-port').value),
+    frontendPort: Number(document.querySelector('#settings-frontend-port').value),
+    allowedOrigins: document.querySelector('#settings-allowed-origins').value
+      .split(/\r?\n/).flatMap((line) => line.split(',')).map((origin) => origin.trim()).filter(Boolean),
+  };
+  const nextManagerPort = Number(document.querySelector('#settings-manager-port').value);
+  if (!Number.isInteger(nextManagerPort) || nextManagerPort < 1 || nextManagerPort > 65535) {
+    throw new Error('本機管理中心 Port 必須介於 1 到 65535。');
+  }
+  const previousManagerPort = managerPort;
+  const saveButton = document.querySelector('#save-settings');
+  saveButton.disabled = true;
+  try {
   const result = await api(`/api/hosts/${encodeURIComponent(host.id)}/update`, {
-    method: 'POST', body: JSON.stringify(answer),
+      method: 'POST', body: JSON.stringify(profile),
+    });
+    await api('/api/settings', {
+      method: 'POST', body: JSON.stringify({ managerPort: nextManagerPort }),
+    });
+    managerPort = nextManagerPort;
+    const hostIdentityChanged = host.host !== profile.host || host.sshPort !== profile.sshPort;
+    const sshSettingsChanged = host.username !== profile.username ||
+      host.sshPort !== profile.sshPort || host.keyPath !== profile.keyPath;
+    const runtimeSettingsChanged = profile.publicPort !== host.publicPort ||
+      profile.backendPort !== host.backendPort || profile.frontendPort !== host.frontendPort ||
+      profile.projectRoot !== host.projectRoot || profile.allowedOrigins.join(',') !== host.allowedOrigins.join(',');
+    await loadHosts();
+    const portNotice = nextManagerPort === previousManagerPort
+      ? '' : ' 本機管理中心 Port 已儲存，關閉並重新啟動管理中心後生效。';
+    const identityNotice = hostIdentityChanged ? ' 主機或 SSH Port 已變更，請重新核對主機指紋。' : '';
+    const sshNotice = sshSettingsChanged ? ' SSH 帳號、Port 或私鑰設定已套用於後續連線。' : '';
+    const runtimeNotice = runtimeSettingsChanged ? ' 遠端專案路徑、服務 Port 與允許來源會在下次部署套用。' : '';
+    setPanel(`${result.host.name} 設定已儲存。${identityNotice}${sshNotice}${portNotice}${runtimeNotice}`, 'success');
+  } finally {
+    saveButton.disabled = false;
+  }
+}
+
+async function loadSshAgentStatus() {
+  const host = selectedHost();
+  const status = document.querySelector('#ssh-agent-status');
+  if (!host) {
+    status.textContent = '目前沒有可選的 Pets 主機。';
+    return;
+  }
+  try {
+    const result = await api(`/api/ssh-agent?hostId=${encodeURIComponent(host.id)}`);
+    const state = result.serviceState === 'Running' ? 'Running' : result.serviceState;
+    const loaded = result.selectedKeyLoaded === true ? '（目前主機金鑰已載入）'
+      : result.selectedKeyLoaded === false ? '（目前主機金鑰尚未載入）' : '';
+    status.textContent = `服務：${state} · 已載入金鑰：${result.loadedKeyCount} 把 ${loaded}`;
+  } catch (error) {
+    status.textContent = `無法檢查 SSH Agent：${error.message}`;
+  }
+}
+
+async function startSshAgent() {
+  const host = selectedHost();
+  if (!host) throw new Error('目前沒有可選的 Pets 主機。');
+  const result = await api('/api/ssh-agent/start', {
+    method: 'POST', body: JSON.stringify({ hostId: host.id }),
   });
-  await loadHosts();
-  setPanel(`${result.host.name} 主機設定已儲存${result.host.trusted ? '。' : '；請重新核對主機指紋後再連線。'}`, 'success');
+  if (result.alreadyLoaded) {
+    setPanel(`${host.name} 私鑰已載入 SSH Agent。`, 'success');
+  } else {
+    setPanel(`已開啟 PowerShell 金鑰視窗，請在視窗中完成 ${host.name} 私鑰載入。需要 UAC 權限時請允許；不會儲存私鑰口令。`, 'success');
+  }
+  await loadSshAgentStatus();
 }
 
 async function removeSelectedHost() {
@@ -227,119 +313,12 @@ function setBadge(id, label, state = '') {
   badge.classList.toggle('bad', state === 'bad');
 }
 
-function displayProductionStatus(status) {
-  if (!status.available) {
-    setBadge('#production-status-badge', '無法確認', 'bad');
-    document.querySelector('#production-status').textContent = status.reason;
-    document.querySelector('#production-commit').textContent = '無法確認';
-    document.querySelector('#production-record-commit').textContent = '無法確認';
-    document.querySelector('#production-time').textContent = '無法確認';
-    return;
-  }
-  setBadge('#production-status-badge', '已取得', 'good');
-  const labels = { RUNNING: '部署進行中', FAILED: '部署失敗', DEPLOYED: '部署完成，等待人工驗收', SUCCESS: '部署及驗收成功' };
-  document.querySelector('#production-status').textContent = labels[status.status] || status.status;
-  document.querySelector('#production-commit').textContent = status.liveCommit || '無法確認';
-  document.querySelector('#production-record-commit').textContent = status.commit;
-  document.querySelector('#production-time').textContent = window.OperationsTime.formatTaipeiTimestamp(status.verifiedAt || status.timestamp);
-}
-
 function displayCompletedDeployment(operation) {
   const result = operation.result;
   if (operation.kind !== 'deploy' || operation.status !== 'succeeded' ||
       !result?.shaMatches || !/^[a-f0-9]{40}$/.test(result.deployedCommit || '')) return;
-
-  const deployedCommit = result.deployedCommit;
-  const state = result.deploymentState || {};
-  document.querySelector('#local-head').textContent = deployedCommit;
-  document.querySelector('#github-master').textContent = deployedCommit;
-  document.querySelector('#production-status').textContent = '部署及驗收成功';
-  document.querySelector('#production-commit').textContent = deployedCommit;
-  document.querySelector('#production-record-commit').textContent = state.commit || deployedCommit;
-  document.querySelector('#production-time').textContent = state.verifiedAt || state.timestamp
-    ? window.OperationsTime.formatTaipeiTimestamp(state.verifiedAt || state.timestamp)
-    : '本次部署已完成';
-  setBadge('#production-status-badge', 'SHA 已核對', 'good');
   document.querySelector('#status-message').textContent =
-    `部署成功；本機、GitHub、Production SHA 已一致：${deployedCommit}`;
-}
-
-async function refreshStatus() {
-  const host = selectedHost();
-  if (!host) throw new Error('目前沒有可選的主機設定。');
-  if (!host.trusted) {
-    setPanel('此主機尚未完成 ED25519 指紋核對；請先使用「核對新主機指紋」。', 'error');
-    return;
-  }
-  const credentials = await openConfirmation({
-    title: `查詢 ${host.name} 狀態`, eyebrow: '唯讀查詢',
-    paragraphs: [
-      { text: `目標主機：${host.username}@${host.host}。請輸入該主機的 SSH 帳號與密碼。資料只用於這次唯讀查詢，不會儲存。` },
-      { text: `主機指紋：${host.fingerprint}。此設定與其他主機分開保存。`, note: true },
-    ],
-    fields: [
-      { name: 'username', label: 'SSH 帳號', value: host.username, autocomplete: 'username' },
-      { name: 'password', label: 'SSH 密碼', type: 'password', autocomplete: 'current-password' },
-    ],
-    confirmText: '查詢狀態', validate: (value) => !value.username || !value.password ? '請輸入帳號與密碼。' : '',
-  });
-  if (!credentials) return;
-  const button = document.querySelector('#refresh-status');
-  button.disabled = true;
-  document.querySelector('#service-status').textContent = '管理中心已連線；正在查詢正式環境…';
-  document.querySelector('#status-message').textContent = '正在查詢本機與 Production 狀態…';
-  setBadge('#local-status-badge', '查詢中');
-  setBadge('#production-status-badge', '查詢中');
-  try {
-    const [localResult, productionResult] = await Promise.allSettled([
-      api('/api/status/local'),
-      api('/api/status/production', { method: 'POST', body: JSON.stringify({ ...credentials, hostId: host.id }) }),
-    ]);
-    if (localResult.status === 'fulfilled') {
-      const local = localResult.value;
-      document.querySelector('#local-branch').textContent = local.branch;
-      document.querySelector('#local-worktree').textContent = local.clean ? '乾淨' : `有 ${local.changedCount} 項變更`;
-      document.querySelector('#local-head').textContent = local.head;
-      document.querySelector('#github-master').textContent = local.githubMaster || local.githubReason || '無法確認';
-      setBadge('#local-status-badge', local.clean ? '狀態正常' : '有未提交變更', local.clean ? 'good' : 'bad');
-    } else {
-      document.querySelector('#local-branch').textContent = '無法取得';
-      document.querySelector('#local-worktree').textContent = '無法取得';
-      document.querySelector('#local-head').textContent = '無法取得';
-      document.querySelector('#github-master').textContent = '無法確認';
-      setBadge('#local-status-badge', '查詢失敗', 'bad');
-    }
-
-    const production = productionResult.status === 'fulfilled'
-      ? productionResult.value
-      : { available: false, reason: productionResult.reason.message || '查詢失敗。' };
-    displayProductionStatus(production);
-    document.querySelector('#service-status').textContent = production.available
-      ? `管理中心已連線；${host.name} 狀態已更新`
-      : `管理中心已連線；${host.name} 查詢失敗`;
-    const localAvailable = localResult.status === 'fulfilled';
-    document.querySelector('#status-message').textContent = localAvailable
-      ? production.available ? '狀態已更新；Production 查詢為唯讀。' : `本機狀態已更新；Production 查詢未完成：${production.reason}`
-      : `本機狀態查詢失敗：${localResult.reason.message || '查詢失敗。'}`;
-    if (localAvailable) {
-      const local = localResult.value;
-      const comparison = local.githubMaster && production.available
-        ? (local.head === local.githubMaster && local.head === production.liveCommit && production.commit === production.liveCommit
-          ? '本機、GitHub、Production 程式與部署紀錄 SHA 完全一致。'
-          : `SHA 不一致：本機 ${local.head}；GitHub ${local.githubMaster}；Production 程式 ${production.liveCommit}；部署紀錄 ${production.commit}。`)
-        : local.githubMaster
-          ? `本機與 GitHub SHA ${local.head === local.githubMaster ? '一致' : '不一致'}；Production SHA 尚未確認。`
-          : local.githubReason;
-      document.querySelector('#status-message').textContent += ` ${comparison}`;
-    }
-  } catch (error) {
-    setBadge('#local-status-badge', '查詢失敗', 'bad');
-    document.querySelector('#status-message').textContent = error.message;
-    setBadge('#production-status-badge', '未確認', 'bad');
-  } finally {
-    credentials.password = '';
-    button.disabled = false;
-  }
+    `部署完成；Pets Production SHA 已核對：${result.deployedCommit}`;
 }
 
 function openConfirmation({ title, eyebrow = '確認操作', paragraphs = [], fields = [], checkbox, checkboxes = [], confirmText = '確認', validate }) {
@@ -426,15 +405,13 @@ function openConfirmation({ title, eyebrow = '確認操作', paragraphs = [], fi
 }
 
 function renderOperation(operation) {
-  activeOperationLabel.textContent = operation.status === 'waiting-confirmation' ? '等待你的確認' : operation.stage;
+  activeOperationLabel.textContent = operation.stage;
   if (operation.status === 'succeeded') {
     setPanel(operation.summary || '操作成功。', 'success');
   } else if (operation.status === 'unconfirmed') {
     setPanel(operation.error || '遠端結果未確認。請先查詢狀態，勿直接重試。', 'unconfirmed');
   } else if (operation.status === 'failed') {
     setPanel(operation.error || '操作失敗。', 'error');
-  } else if (operation.status === 'waiting-confirmation') {
-    setPanel(`等待確認：${operation.confirmation?.message || '請依畫面提示完成確認。'}`);
   } else {
     setPanel(`操作進行中：${operation.stage}。請保持管理中心啟動視窗開啟。`);
   }
@@ -446,62 +423,8 @@ function renderOperation(operation) {
   }
 }
 
-const promptDetails = {
-  'push-authorization': (prompt) => ({
-    title: '確認推送版本', eyebrow: '部署步驟 1',
-    paragraphs: [{ text: 'GitHub master 尚未包含目前要部署的版本。若要推送這個指定版本，請輸入下方完整版本識別碼。' }, { text: `指定版本：${prompt.expectedCommit}`, note: true }],
-    fields: [{ name: 'value', label: '完整版本識別碼' }], confirmText: '授權此推送',
-    validate: (value) => value.value === prompt.expectedCommit ? '' : '版本識別碼不符；尚未送出確認。',
-  }),
-  'unverified-recovery': (prompt) => ({
-    title: '封存未驗收部署並重新部署', eyebrow: '部署恢復確認',
-    paragraphs: [
-      { text: `Production 目前記錄的 commit ${prompt.expectedCommit} 已完成技術部署，但 Browser Acceptance 尚未通過。這一步不會把舊部署標記為成功；它會封存舊狀態，並在接下來明確授權的新部署中保留舊 commit 作為前一版紀錄。`, note: true },
-      { text: `確認舊版驗收未通過，並授權繼續部署新 commit，請輸入 RECOVER ${prompt.expectedCommit}。` },
-    ],
-    fields: [{ name: 'value', label: '恢復確認文字' }], confirmText: '封存舊狀態並繼續',
-    validate: (value) => value.value === `RECOVER ${prompt.expectedCommit}` ? '' : `請完整輸入 RECOVER ${prompt.expectedCommit}。`,
-  }),
-  'deploy-freeze': (prompt) => ({
-    title: '確認正式部署', eyebrow: '部署步驟 2',
-    paragraphs: [{ text: '開始正式部署前，請確認期間不會更新 GitHub master，也沒有其他正式部署正在執行。' }, { text: `請輸入：DEPLOY ${prompt.expectedCommit} FREEZE`, note: true }],
-    fields: [{ name: 'value', label: '部署確認文字' }], confirmText: '確認部署',
-    validate: (value) => value.value === `DEPLOY ${prompt.expectedCommit} FREEZE` ? '' : '確認文字不符；未開始部署。',
-  }),
-  'browser-acceptance': () => ({
-    title: '完成網站人工驗收', eyebrow: '部署步驟 3',
-    paragraphs: [{ text: '部署已完成技術檢查。請開啟部署入口顯示的網址，手動驗收目前所選主機，確認正常後再輸入 PASS。' }, { text: '若驗收未通過，請取消；系統不會送出最終確認。', note: true }],
-    fields: [{ name: 'value', label: '人工驗收結果' }], confirmText: '送出驗收結果',
-    validate: (value) => value.value === 'PASS' ? '' : '請輸入精確的 PASS。',
-  }),
-  'remote-confirmation': () => ({
-    title: '確認部署驗收結果', eyebrow: '部署步驟 4',
-    paragraphs: [{ text: '你已確認瀏覽器驗收通過。此步驟會將 Production 部署狀態標記為成功。' }, { text: '請輸入 CONFIRM 完成最後確認。', note: true }],
-    fields: [{ name: 'value', label: '最後確認文字' }], confirmText: '完成 Production 確認',
-    validate: (value) => value.value === 'CONFIRM' ? '' : '請輸入精確的 CONFIRM。',
-  }),
-};
-
-async function submitPrompt(operation, prompt) {
-  const build = promptDetails[prompt.type];
-  if (!build) {
-    await api(`/api/operations/${operation.id}/cancel`, { method: 'POST' }).catch(() => {});
-    setPanel('部署入口回報未知確認步驟；已取消等待，請查詢 Production 狀態。', 'unconfirmed');
-    return;
-  }
-  const answer = await openConfirmation(build(prompt));
-  if (!answer) {
-    await api(`/api/operations/${operation.id}/cancel`, { method: 'POST' });
-    return;
-  }
-  await api(`/api/operations/${operation.id}/confirm`, {
-    method: 'POST', body: JSON.stringify({ value: answer.value }),
-  });
-}
-
 async function watchOperation(operationId) {
   currentOperationId = operationId;
-  handledPrompt = null;
   busy = true;
   setButtonsDisabled(true);
   try {
@@ -509,17 +432,6 @@ async function watchOperation(operationId) {
       const operation = await api(`/api/operations/${operationId}`);
       renderOperation(operation);
       displayCompletedDeployment(operation);
-      if (operation.status === 'waiting-confirmation' && operation.confirmation) {
-        const promptKey = `${operation.id}:${operation.confirmation.type}`;
-        if (handledPrompt !== promptKey) {
-          handledPrompt = promptKey;
-          try { await submitPrompt(operation, operation.confirmation); }
-          catch (error) {
-            await api(`/api/operations/${operation.id}/cancel`, { method: 'POST' }).catch(() => {});
-            setPanel(`${error.message} 已取消此確認步驟。`, 'error');
-          }
-        }
-      }
       if (['succeeded', 'failed', 'unconfirmed'].includes(operation.status)) break;
       await new Promise((resolve) => setTimeout(resolve, 900));
     }
@@ -533,7 +445,14 @@ async function watchOperation(operationId) {
 }
 
 function setButtonsDisabled(disabled) {
-  document.querySelectorAll('.card-action, #refresh-status, #trust-host, #host-profile, #load-changes, #edit-host, #restore-host, #removed-host-profile, #rotate-ssh-key').forEach((button) => { button.disabled = disabled; });
+  document.querySelectorAll(
+    '.feature-card, .back-button, [data-action], #trust-host, #host-profile, ' +
+    '#load-changes, #restore-host, #removed-host-profile, #rotate-ssh-key, #save-settings, ' +
+    '#check-ssh-agent, #start-ssh-agent, #settings-form input, #settings-form textarea, ' +
+    '#refresh-releases, #refresh-deploy-releases, #publish-release, #release-select, ' +
+    '#load-services, #load-service-logs, #service-log-name, #reload-backups, .release-row button, [data-service-action]',
+  ).forEach((button) => { button.disabled = disabled; });
+  document.querySelectorAll('.service-card button').forEach((button) => { button.disabled = disabled; });
   document.querySelector('#remove-host').disabled = disabled || hosts.length <= 1;
   document.querySelector('#restore-host').disabled = disabled || removedHosts.length === 0;
   document.querySelector('#removed-host-profile').disabled = disabled || removedHosts.length === 0;
@@ -569,7 +488,21 @@ async function loadChanges() {
   const button = document.querySelector('#load-changes');
   button.disabled = true;
   changeSummary.textContent = '正在讀取本機變更…';
-  try { renderChanges(await api('/api/git/changes')); }
+  try {
+    const data = await api('/api/git/changes');
+    renderChanges(data);
+    document.querySelector('#settings-project-root').textContent = data.root;
+    document.querySelector('#settings-project-root-detail').textContent = data.root;
+    document.querySelector('#worktree-branch').textContent = data.branch;
+    document.querySelector('#worktree-head').textContent = data.head;
+    const status = await api('/api/status/local');
+    document.querySelector('#worktree-sync').textContent = status.githubMaster === status.head
+      ? '同步' : status.githubMaster ? '本機與 GitHub 有差異' : status.githubReason || '無法確認';
+    document.querySelector('#home-worktree-meta').replaceChildren(
+      document.createTextNode(`${data.files.filter((file) => !file.sensitive).length} 個可提交修改 `),
+      element('b', '', '→'),
+    );
+  }
   finally { button.disabled = false; }
 }
 
@@ -594,30 +527,14 @@ async function commitReviewedChanges() {
     setPanel('沒有可提交的本機變更。受保護檔案不會由此功能處理。', 'error');
     return;
   }
-  const answer = await openConfirmation({
-    title: '確認建立本機提交', eyebrow: '本機 Git 提交',
-    paragraphs: [
-      { text: `將一次提交 ${preview.files.length} 個目前可提交的變更：` },
-      { text: preview.files.map((entry) => entry.originalPath ? `${entry.originalPath} → ${entry.path}` : entry.path).join('\n'), note: true },
-      ...(preview.excludedSensitiveCount || preview.protectedChangesRemain
-        ? [{ text: '部分機密或受保護路徑不會列出、不會納入本次提交。', note: true }]
-        : []),
-      { text: `提交說明：${message}` },
-      { text: '這一步只建立本機提交，不會連線或上傳 GitHub，也不會部署 Production。Git 提交或檔案過濾設定可能執行本機程式。', note: true },
-      { text: '輸入 COMMIT 才會繼續。' },
-    ],
-    fields: [{ name: 'confirmation', label: '提交確認文字' }], confirmText: '建立本機提交',
-    validate: (value) => value.confirmation === 'COMMIT' ? '' : '請輸入精確的 COMMIT。',
-  });
-  if (!answer) return;
   busy = true;
   setButtonsDisabled(true);
   try {
     const result = await api('/api/git/commit-all', { method: 'POST', body: JSON.stringify({
-      expectedHead: preview.head, expectedFiles: preview.files, message, confirmation: answer.confirmation,
+      expectedHead: preview.head, expectedFiles: preview.files, message,
     }) });
     document.querySelector('#commit-message').value = '';
-    setPanel(`已建立本機提交：${result.head}`, 'success');
+    setPanel(`已提交並推送至 GitHub master：${result.head}`, 'success');
     if (result.output) operationOutput.replaceChildren(element('li', '', result.output));
     await loadChanges();
   } catch (error) { setPanel(error.message, 'error'); }
@@ -627,118 +544,27 @@ async function commitReviewedChanges() {
 async function beginBackup() {
   const host = selectedHost();
   if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
-  const credentials = await openConfirmation({
-    title: `連線查詢 ${host.name} 備份清單`, eyebrow: '主機帳號驗證',
-    paragraphs: [
-      { text: `目標主機：${host.username}@${host.host}。密碼只用於本次操作，結束後會清除。` },
-      { text: `已核對的主機指紋：${host.fingerprint}。管理中心不會儲存密碼。`, note: true },
-    ],
-    fields: [
-      { name: 'username', label: 'SSH 帳號', value: host.username, autocomplete: 'username' },
-      { name: 'password', label: 'Production 密碼', type: 'password', autocomplete: 'current-password' },
-    ],
-    confirmText: '查詢備份清單',
-    validate: (value) => !value.username || !value.password ? '請輸入帳號與密碼。' : '',
+  await beginOperation('backup', { hostId: host.id });
+  await loadBackupList().catch((error) => {
+    document.querySelector('#backup-message').textContent = error.message;
   });
-  if (!credentials) return;
-  let target;
-  try {
-    target = await api('/api/backups', { method: 'POST', body: JSON.stringify({ ...credentials, hostId: host.id }) });
-  } catch (error) {
-    credentials.password = '';
-    throw error;
-  }
-  const answer = await openConfirmation({
-    title: '建立 Production 備份', eyebrow: '建立備份',
-    paragraphs: [
-      { text: `目標主機：${host.name}；資料庫：${target.database}` },
-      { text: '備份包含資料庫與合約 PDF，完成後會驗證備份及 checksum。' },
-      { text: '既有備份政策會刪除超過 30 天的備份檔及其 checksum。此操作會寫入 Production 資料。', note: true },
-      { text: '請輸入 BACKUP 確認執行。' },
-    ],
-    fields: [{ name: 'value', label: '備份確認文字' }], confirmText: '建立備份',
-    validate: (value) => value.value === 'BACKUP' ? '' : '請輸入精確的 BACKUP。',
-  });
-  if (!answer) { credentials.password = ''; return; }
-  try {
-    await beginOperation('backup', { confirmation: answer.value, credentials, hostId: host.id });
-  } finally {
-    credentials.password = '';
-  }
-}
-
-async function verifyExistingBackup() {
-  const host = selectedHost();
-  if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
-  const credentials = await openConfirmation({
-    title: `驗證 ${host.name} 備份`, eyebrow: '唯讀檢查',
-    paragraphs: [
-      { text: `目標主機：${host.username}@${host.host}。選擇備份後只會讀取檔案與 checksum。` },
-      { text: `已核對的主機指紋：${host.fingerprint}；密碼不會儲存。`, note: true },
-    ],
-    fields: [
-      { name: 'username', label: 'SSH 帳號', value: host.username, autocomplete: 'username' },
-      { name: 'password', label: 'Production 密碼', type: 'password', autocomplete: 'current-password' },
-    ],
-    confirmText: '載入備份清單',
-    validate: (value) => !value.username || !value.password ? '請輸入帳號與密碼。' : '',
-  });
-  if (!credentials) return;
-  busy = true;
-  setButtonsDisabled(true);
-  operationOutput.replaceChildren();
-  try {
-    setPanel('正在唯讀載入 Production 備份清單…');
-    const target = await api('/api/backups', { method: 'POST', body: JSON.stringify({ ...credentials, hostId: host.id }) });
-    if (!target.backups.length) {
-      setPanel(`Production 資料庫 ${target.database} 目前沒有可供檢查的備份。`, 'error');
-      return;
-    }
-    const choice = await openConfirmation({
-      title: '選擇要驗證的備份', eyebrow: '唯讀檢查',
-      paragraphs: [
-        { text: `目標主機：${host.name}；資料庫：${target.database}` },
-        { text: '此操作只讀取所選備份及 checksum，驗證完成後會顯示明確結果。' },
-      ],
-      fields: [{ name: 'backupName', label: '備份檔案', options: target.backups.map((name) => ({ value: name, label: window.OperationsTime.formatBackupOption(name) })) }],
-      confirmText: '開始唯讀驗證',
-    });
-    if (!choice) return;
-    setPanel(`正在唯讀驗證 ${choice.backupName}…`);
-    const result = await api('/api/backups/verify', {
-      method: 'POST', body: JSON.stringify({ ...credentials, backupName: choice.backupName, hostId: host.id }),
-    });
-    setPanel(`驗證成功：${result.backupName}；備份檔存在且 checksum 相符。`, 'success');
-    operationOutput.replaceChildren(element('li', '', result.detail));
-  } finally {
-    credentials.password = '';
-    busy = false;
-    setButtonsDisabled(false);
-  }
 }
 
 async function beginDeployment() {
   const host = selectedHost();
   if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
+  const releaseTag = document.querySelector('#release-select').value;
+  const release = releases.find((item) => item.tag === releaseTag);
+  if (!release) throw new Error('請先讀取並選擇一個已發布的 Pets 版本標籤。');
   const local = await api('/api/status/local');
   if (local.branch !== 'master' || !local.clean) {
     setPanel(`部署已阻擋：分支為「${local.branch}」，工作樹${local.clean ? '乾淨' : `有 ${local.changedCount} 項變更`}。請先處理本機 Git 狀態。`, 'error');
     return;
   }
-  const answer = await openConfirmation({
-    title: `更新 ${host.name} 網站`, eyebrow: '更新網站',
-    paragraphs: [
-      { text: `部署目標：${host.username}@${host.host}（${host.siteUrl}）` },
-      { text: `目標版本：${local.head}` },
-      { text: '此流程會執行既有部署預檢；若 GitHub master 落後，之後會另外要求你確認是否推送。' },
-      { text: '部署會更新 Production 網站服務，並可能建立正式備份。請先確認你要繼續。', note: true },
-      { text: '請輸入 DEPLOY 開始預檢。' },
-    ],
-    fields: [{ name: 'value', label: '開始部署確認' }], confirmText: '開始部署預檢',
-    validate: (value) => value.value === 'DEPLOY' ? '' : '請輸入精確的 DEPLOY。',
-  });
-  if (!answer) return;
-  await beginOperation('deploy', { confirmation: answer.value, hostId: host.id });
+  if (local.head !== release.commit || local.githubMaster !== release.commit) {
+    throw new Error(`所選版本 ${releaseTag} 不等於目前 GitHub master；Pets 既有部署安全檢查只允許部署最新同步版本。`);
+  }
+  await beginOperation('deploy', { hostId: host.id, releaseTag });
 }
 
 async function beginBootstrap() {
@@ -798,48 +624,15 @@ async function beginBootstrap() {
   }
 }
 
-async function beginRestore() {
+async function beginRestore(backupName) {
   const host = selectedHost();
   if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
-  const target = await api(`/api/backups?hostId=${encodeURIComponent(host.id)}`);
-  if (target.backups.length === 0) {
-    setPanel(`Production 資料庫 ${target.database} 的備份目錄目前沒有可用備份。`, 'error');
-    return;
-  }
-  const answer = await openConfirmation({
-    title: '還原 Production 資料', eyebrow: '破壞性操作',
-    paragraphs: [
-      { text: `目標主機：${host.name}；資料庫：${target.database}` },
-      { text: '還原會覆寫資料庫現有資料及合約 PDF。管理中心不會自動停止服務。', note: true },
-      { text: '只有在 pets-backend.service 與 pets-frontend.service 都已停止時才可繼續。請先確認備份選擇正確。' },
-    ],
-    fields: [
-      { name: 'backupName', label: '選擇備份', options: target.backups.map((name) => ({ value: name, label: window.OperationsTime.formatBackupOption(name) })) },
-      { name: 'confirmation', label: '輸入 RESTORE 確認' },
-    ],
-    checkbox: { name: 'servicesStopped', label: '我已確認 pets-backend.service 與 pets-frontend.service 均已停止。' },
-    confirmText: '執行還原',
-    validate: (value) => !value.servicesStopped ? '請先確認兩個應用服務均已停止。' : value.confirmation !== 'RESTORE' ? '請輸入精確的 RESTORE。' : '',
-  });
-  if (!answer) return;
-  const second = await openConfirmation({
-    title: '最後確認還原', eyebrow: '再次確認 Production',
-    paragraphs: [
-      { text: `即將還原備份：${answer.backupName}` },
-      { text: `目標資料庫：${target.database}` },
-      { text: '這會取代 Production 資料庫與合約 PDF，且無法保證回復至還原前狀態。', note: true },
-      { text: '再次輸入 RESTORE 才會送出命令。' },
-    ],
-    fields: [{ name: 'confirmation', label: '最後還原確認' }], confirmText: '確認並還原',
-    validate: (value) => value.confirmation === 'RESTORE' ? '' : '請輸入精確的 RESTORE。',
-  });
-  if (!second) return;
-  await beginOperation('restore', {
-    backupName: answer.backupName,
-    servicesStopped: answer.servicesStopped,
-    confirmation: second.confirmation,
-    hostId: host.id,
-  });
+  if (!/^pets_backup_\d{8}_\d{6}\.tar\.gz$/.test(backupName || '')) throw new Error('備份檔名無效。');
+  await beginOperation('restore', { backupName, hostId: host.id });
+  await Promise.all([
+    loadBackupList().catch((error) => { document.querySelector('#backup-message').textContent = error.message; }),
+    loadServices().catch((error) => { document.querySelector('#service-summary').textContent = error.message; }),
+  ]);
 }
 
 async function beginOperation(kind, payload) {
@@ -850,30 +643,278 @@ async function beginOperation(kind, payload) {
   await watchOperation(operation.id);
 }
 
-document.querySelector('#refresh-status').addEventListener('click', () => refreshStatus().catch((error) => setPanel(error.message, 'error')));
+function compareReleaseTags(left, right) {
+  const a = left.slice(1).split('.').map(Number);
+  const b = right.slice(1).split('.').map(Number);
+  return b[0] - a[0] || b[1] - a[1] || b[2] - a[2];
+}
+
+function nextReleaseTag(latest) {
+  if (!latest) return 'v1.0.0';
+  const [major, minor, patch] = latest.slice(1).split('.').map(Number);
+  return `v${major}.${minor}.${patch + 1}`;
+}
+
+async function loadReleases() {
+  const result = await api('/api/releases');
+  releases = result.releases.sort((a, b) => compareReleaseTags(a.tag, b.tag));
+  const status = result.status;
+  document.querySelector('#release-master-sha').textContent = status.githubMaster || status.githubReason || '無法確認';
+  const synchronized = status.branch === 'master' && status.clean && status.head === status.githubMaster;
+  setBadge('#release-sync-status', synchronized ? 'master 已同步' : '需先同步 master', synchronized ? 'good' : 'bad');
+  document.querySelector('#release-list').replaceChildren();
+  for (const release of releases) {
+    const row = element('li', 'release-row');
+    const details = element('div', 'release-details');
+    details.append(element('strong', '', release.tag), element('span', 'mono', release.commit));
+    row.append(details);
+    if (release.commit === status.githubMaster) row.append(element('span', 'mini-badge good', '目前 master'));
+    document.querySelector('#release-list').append(row);
+  }
+  if (!releases.length) document.querySelector('#release-list').append(element('li', 'empty-changes', 'GitHub 尚無 Pets vX.Y.Z 標籤。'));
+  const select = document.querySelector('#release-select');
+  select.replaceChildren();
+  if (!releases.length) {
+    select.append(element('option', '', '尚無已發布版本'));
+    select.value = '';
+  } else {
+    for (const release of releases) {
+      const option = element('option', '', `${release.tag} · ${release.commit.slice(0, 12)}`);
+      option.value = release.tag;
+      select.append(option);
+    }
+    select.value = releases.find((release) => release.commit === status.githubMaster)?.tag || releases[0].tag;
+  }
+  document.querySelector('#release-message').textContent = synchronized
+    ? `master 已推送且工作樹乾淨；目前 GitHub master 為 ${status.head.slice(0, 12)}。`
+    : `發布標籤前需在 master 分支整理修改，並確認 GitHub 與本機版本同步。${status.githubReason ? ` ${status.githubReason}` : ''}`;
+  document.querySelector('#home-release-meta').replaceChildren(
+    document.createTextNode(releases.length ? `${releases.length} 個 Pets 版本標籤` : '尚無已發布版本'),
+    element('b', '', '→'),
+  );
+  document.querySelector('#home-deploy-meta').replaceChildren(
+    document.createTextNode(releases.length ? `最新版本 ${releases[0].tag}` : '尚無已發布版本'),
+    element('b', '', '→'),
+  );
+  const tagInput = document.querySelector('#release-tag');
+  if (!tagInput.dataset.edited) tagInput.value = nextReleaseTag(releases[0]?.tag);
+  return result;
+}
+
+async function publishRelease() {
+  if (busy) return;
+  busy = true;
+  setButtonsDisabled(true);
+  try {
+  const tag = document.querySelector('#release-tag').value.trim();
+  if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)) {
+    throw new Error('Pets 版本標籤需使用 vX.Y.Z 格式，例如 v1.2.3。');
+  }
+  const result = await api('/api/releases');
+  const { status } = result;
+  if (status.branch !== 'master' || !status.clean || status.head !== status.githubMaster) {
+    throw new Error('建立標籤前需確認 master 工作樹乾淨，且本機、GitHub master SHA 完全一致。');
+  }
+  if (result.releases.some((release) => release.tag === tag)) throw new Error(`${tag} 已發布；標籤不可覆寫。`);
+  const published = await api('/api/releases', {
+    method: 'POST',
+    body: JSON.stringify({ tag, expectedHead: status.head }),
+  });
+  document.querySelector('#release-message').textContent = `${published.tag} 已推送至 GitHub，commit ${published.commit}。`;
+  setPanel(`${published.tag} 已建立並推送至 GitHub。`, 'success');
+  await loadReleases();
+  } finally {
+    busy = false;
+    setButtonsDisabled(false);
+  }
+}
+
+async function loadServices() {
+  const host = selectedHost();
+  if (!host?.trusted) throw new Error('所選主機尚未完成 ED25519 指紋核對；未連線。');
+  const result = await api(`/api/services?hostId=${encodeURIComponent(host.id)}`);
+  const serviceList = document.querySelector('#service-list');
+  serviceList.replaceChildren();
+  for (const service of result.services) {
+    const card = element('article', 'service-card');
+    const label = service.name === 'pets-backend.service' ? 'Pets Backend'
+      : service.name === 'pets-frontend.service' ? 'Pets Frontend'
+        : service.name === 'mysql.service' ? 'MySQL 資料庫' : 'Nginx 網站入口';
+    const stateLabel = service.status === 'active' ? '運作正常' : service.status;
+    card.append(element('strong', '', label), element(`span`, `service-state ${service.status === 'active' ? 'good' : 'bad'}`, stateLabel));
+    serviceList.append(card);
+  }
+  document.querySelector('#service-summary').textContent = `${host.name} 服務狀態已更新。`;
+  setPanel(`${host.name} Pets 服務狀態已更新。`, 'success');
+}
+
+async function controlServices(action) {
+  const host = selectedHost();
+  if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
+  await beginOperation('service-control', { hostId: host.id, action });
+  await loadServices().catch((error) => {
+    document.querySelector('#service-summary').textContent = `重新查詢狀態失敗：${error.message}`;
+  });
+}
+
+async function loadServiceLogs() {
+  const host = selectedHost();
+  if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
+  const service = document.querySelector('#service-log-name').value;
+  const result = await api(`/api/services/logs?hostId=${encodeURIComponent(host.id)}&service=${encodeURIComponent(service)}`);
+  const output = document.querySelector('#service-logs');
+  output.textContent = result.lines.join('\n') || '此服務目前沒有可顯示的日誌。';
+  output.hidden = false;
+  setPanel(`${service} 最近 ${result.lines.length} 行日誌已載入。`, 'success');
+}
+
+async function loadBackupList() {
+  const host = selectedHost();
+  const list = document.querySelector('#backup-list');
+  if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
+  document.querySelector('#backup-message').textContent = '正在讀取 Production 備份清單…';
+  const result = await api(`/api/backups?hostId=${encodeURIComponent(host.id)}`);
+  list.replaceChildren();
+  for (const name of result.backups) {
+    const row = element('li', 'release-row');
+    const label = element('span', '', window.OperationsTime.formatBackupOption(name));
+    const actions = element('div', 'backup-row-actions');
+    const download = element('button', 'small-button', '下載到其他位置');
+    download.type = 'button';
+    download.addEventListener('click', () => downloadBackup(name).catch((error) => setPanel(error.message, 'error')));
+    const restore = element('button', 'small-button', '還原');
+    restore.type = 'button';
+    restore.addEventListener('click', () => beginRestore(name).catch((error) => setPanel(error.message, 'error')));
+    actions.append(download, restore);
+    row.append(label, actions);
+    list.append(row);
+  }
+  if (!result.backups.length) list.append(element('li', 'empty-changes', '目前沒有可用的 Pets Production 備份。'));
+  document.querySelector('#backup-message').textContent =
+    `資料庫 ${result.database} · ${result.backups.length} 個備份。清單為唯讀查詢。`;
+  document.querySelector('#home-backup-meta').replaceChildren(
+    document.createTextNode(`${result.backups.length} 個 Production 備份`),
+    element('b', '', '→'),
+  );
+}
+
+async function downloadBackup(name) {
+  const host = selectedHost();
+  if (!host?.trusted) throw new Error('所選主機尚未完成指紋核對；未連線。');
+  if (busy) return;
+  busy = true;
+  setButtonsDisabled(true);
+  setPanel(`正在從 ${host.name} 下載 ${name}…`);
+  try {
+    const response = await fetch(
+      `/api/backups/download?hostId=${encodeURIComponent(host.id)}&name=${encodeURIComponent(name)}`,
+      { headers: { 'X-Ops-Token': token }, cache: 'no-store', credentials: 'same-origin' },
+    );
+    if (!response.ok) {
+      let body;
+      try { body = await response.json(); }
+      catch { throw new Error('備份下載失敗；管理中心回傳無法辨識的結果。'); }
+      throw new Error(body.error || '備份下載失敗。');
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = element('a');
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setPanel(`備份 ${name} 已送交瀏覽器下載。`, 'success');
+  } finally {
+    busy = false;
+    setButtonsDisabled(false);
+  }
+}
+
+function navigateTo(page) {
+  const pages = new Map([
+    ['home', '#home-page'], ['worktree', '#page-worktree'], ['releases', '#page-releases'],
+    ['deploy', '#page-deploy'], ['services', '#page-services'], ['backups', '#page-backups'],
+    ['settings', '#page-settings'],
+  ]);
+  if (!pages.has(page)) return;
+  for (const selector of pages.values()) document.querySelector(selector).hidden = selector !== pages.get(page);
+  window.scrollTo({ top: 0, behavior: 'auto' });
+  const loaders = {
+    worktree: loadChanges,
+    releases: loadReleases,
+    deploy: loadReleases,
+    services: loadServices,
+    backups: loadBackupList,
+  };
+  if (loaders[page]) {
+    loaders[page]().catch((error) => {
+      setPanel(error.message, 'error');
+      const messageId = page === 'services' ? '#service-summary'
+        : page === 'backups' ? '#backup-message'
+          : page === 'releases' ? '#release-message' : null;
+      if (messageId) document.querySelector(messageId).textContent = error.message;
+    });
+  }
+}
+
+document.querySelectorAll('[data-navigate]').forEach((button) => {
+  button.addEventListener('click', (event) => {
+    if (button.tagName === 'A') event.preventDefault();
+    navigateTo(button.dataset.navigate);
+  });
+});
 document.querySelector('#host-profile').addEventListener('change', () => {
   activeHostId = document.querySelector('#host-profile').value;
   updateSelectedHost();
   loadSshKeyStatus().catch((error) => setPanel(error.message, 'error'));
+  loadSshAgentStatus();
 });
 document.querySelector('#trust-host').addEventListener('click', () => trustSelectedHost().catch((error) => setPanel(error.message, 'error')));
-document.querySelector('#edit-host').addEventListener('click', () => editSelectedHost().catch((error) => setPanel(error.message, 'error')));
+document.querySelector('#settings-form').addEventListener('submit', (event) => {
+  saveSettings(event).catch((error) => setPanel(error.message, 'error'));
+});
+document.querySelector('#check-ssh-agent').addEventListener('click', () => loadSshAgentStatus());
+document.querySelector('#start-ssh-agent').addEventListener('click', () => {
+  startSshAgent().catch((error) => setPanel(error.message, 'error'));
+});
 document.querySelector('#remove-host').addEventListener('click', () => removeSelectedHost().catch((error) => setPanel(error.message, 'error')));
 document.querySelector('#restore-host').addEventListener('click', () => restoreHost().catch((error) => setPanel(error.message, 'error')));
 document.querySelector('#rotate-ssh-key').addEventListener('click', () => rotateSelectedSshKey().catch((error) => setPanel(error.message, 'error')));
 document.querySelector('#load-changes').addEventListener('click', () => loadChanges().catch((error) => { changeSummary.textContent = error.message; setPanel(error.message, 'error'); }));
 commitButton.addEventListener('click', () => commitReviewedChanges().catch((error) => setPanel(error.message, 'error')));
+document.querySelector('#refresh-releases').addEventListener('click', () => loadReleases().catch((error) => {
+  document.querySelector('#release-message').textContent = error.message;
+  setPanel(error.message, 'error');
+}));
+document.querySelector('#refresh-deploy-releases').addEventListener('click', () => loadReleases().catch((error) => setPanel(error.message, 'error')));
+document.querySelector('#release-tag').addEventListener('input', (event) => { event.currentTarget.dataset.edited = 'true'; });
+document.querySelector('#publish-release').addEventListener('click', () => publishRelease().catch((error) => {
+  document.querySelector('#release-message').textContent = error.message;
+  setPanel(error.message, 'error');
+}));
+document.querySelector('#load-services').addEventListener('click', () => loadServices().catch((error) => {
+  document.querySelector('#service-summary').textContent = error.message;
+  setPanel(error.message, 'error');
+}));
+document.querySelector('#load-service-logs').addEventListener('click', () => loadServiceLogs().catch((error) => setPanel(error.message, 'error')));
+document.querySelector('#reload-backups').addEventListener('click', () => loadBackupList().catch((error) => {
+  document.querySelector('#backup-message').textContent = error.message;
+  setPanel(error.message, 'error');
+}));
+document.querySelectorAll('[data-service-action]').forEach((button) => {
+  button.addEventListener('click', () => controlServices(button.dataset.serviceAction).catch((error) => {
+    document.querySelector('#service-summary').textContent = error.message;
+    setPanel(error.message, 'error');
+  }));
+});
 document.querySelectorAll('[data-action]').forEach((button) => {
   button.addEventListener('click', async () => {
     if (busy) return;
     try {
       const action = button.dataset.action;
-      if (action === 'status') await refreshStatus();
-      else if (action === 'bootstrap') await beginBootstrap();
+      if (action === 'bootstrap') await beginBootstrap();
       else if (action === 'backup') await beginBackup();
-      else if (action === 'verify-backup') await verifyExistingBackup();
       else if (action === 'deploy') await beginDeployment();
-      else if (action === 'restore') await beginRestore();
     } catch (error) {
       setPanel(error.message, 'error');
     }
@@ -881,6 +922,7 @@ document.querySelectorAll('[data-action]').forEach((button) => {
 
 });
 
+document.querySelector('#settings-project-root-detail').textContent = '正在讀取本機 Pets 專案目錄…';
 loadHosts().catch((error) => {
   setPanel(`無法載入主機設定：${error.message}`, 'error');
   document.querySelector('#host-profile').disabled = true;

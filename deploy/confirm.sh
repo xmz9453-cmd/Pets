@@ -96,7 +96,7 @@ if [ -n "${CURRENT_LOG_FILE}" ] && [ -f "${CURRENT_LOG_FILE}" ]; then
   cat <<EOF >> "${CURRENT_LOG_FILE}"
 
 ===== PRODUCTION VERIFICATION =====
-user=zhe
+user=$(id -un)
 verified_at=${VERIFIED_AT}
 verification=PASS
 result=SUCCESS

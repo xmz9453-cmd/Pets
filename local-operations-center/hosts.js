@@ -8,15 +8,22 @@ const path = require('node:path');
 
 const DEFAULT_HOST = '175.183.34.91';
 const DEFAULT_USER = 'zhe';
+const DEFAULT_SETTINGS = Object.freeze({ managerPort: 4173 });
 const DEFAULTS = [
   {
     id: 'mvp',
     name: 'MVP（現有主機）',
     host: DEFAULT_HOST,
     username: DEFAULT_USER,
+    sshPort: 22,
     projectRoot: '/home/zhe/pets',
     backupDirectory: '/home/zhe/pets-backups',
     stateFile: '/home/zhe/pets-deploy-state/deployment.state',
+    publicPort: 80,
+    backendPort: 3001,
+    frontendPort: 3000,
+    allowedOrigins: [`http://${DEFAULT_HOST}`],
+    keyPath: '',
     siteUrl: `http://${DEFAULT_HOST}/`,
     fingerprint: 'SHA256:YWPE7arZLZ8/67Ta6hLRdBj73eNdk24klgUo+rRBm6s',
     knownHostsFile: null,
@@ -27,9 +34,15 @@ const DEFAULTS = [
     name: 'PETS（新主機）',
     host: DEFAULT_HOST,
     username: DEFAULT_USER,
+    sshPort: 22,
     projectRoot: '/home/zhe/pets',
     backupDirectory: '/home/zhe/pets-backups',
     stateFile: '/home/zhe/pets-deploy-state/deployment.state',
+    publicPort: 80,
+    backendPort: 3001,
+    frontendPort: 3000,
+    allowedOrigins: [`http://${DEFAULT_HOST}`],
+    keyPath: '',
     siteUrl: `http://${DEFAULT_HOST}/`,
     fingerprint: '',
     hostKeyAlias: 'pets-new-host',
@@ -39,9 +52,15 @@ const DEFAULTS = [
     name: 'PETS 2.0（未來主機）',
     host: DEFAULT_HOST,
     username: DEFAULT_USER,
+    sshPort: 22,
     projectRoot: '/home/zhe/pets',
     backupDirectory: '/home/zhe/pets-backups',
     stateFile: '/home/zhe/pets-deploy-state/deployment.state',
+    publicPort: 80,
+    backendPort: 3001,
+    frontendPort: 3000,
+    allowedOrigins: [`http://${DEFAULT_HOST}`],
+    keyPath: '',
     siteUrl: `http://${DEFAULT_HOST}/`,
     fingerprint: '',
     hostKeyAlias: 'pets-2-host',
@@ -69,21 +88,72 @@ function fingerprintOf(key) {
   return `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
 }
 
+function validPort(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+function validateAllowedOrigins(value) {
+  if (!Array.isArray(value) || value.length > 32) throw new Error('允許來源格式無效；請輸入最多 32 個 HTTP(S) 網站來源。');
+  const origins = value.map((origin) => {
+    if (typeof origin !== 'string' || origin.length > 300) throw new Error('允許來源格式無效；每行須為一個 HTTP(S) 網站來源。');
+    let url;
+    try { url = new URL(origin); }
+    catch { throw new Error('允許來源格式無效；每行須為一個 HTTP(S) 網站來源。'); }
+    if (!['http:', 'https:'].includes(url.protocol) || url.origin !== origin ||
+        !/^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(origin) || url.username || url.password) {
+      throw new Error('允許來源只能輸入純網站來源，例如 https://pets.example.com:8443。');
+    }
+    return origin;
+  });
+  if (new Set(origins).size !== origins.length) throw new Error('允許來源不可重複。');
+  return origins;
+}
+
+function validSiteUrl(value) {
+  if (typeof value !== 'string' || value.length > 300 ||
+      !/^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?\/?$/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) &&
+      (!url.port || validPort(Number(url.port))) && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 function validateProfile(profile) {
   if (!profile || !/^[a-z0-9-]{1,32}$/.test(profile.id) ||
       typeof profile.name !== 'string' || !profile.name.trim() || profile.name.length > 80 ||
       typeof profile.host !== 'string' || !/^[A-Za-z0-9.-]{1,253}$/.test(profile.host) ||
       typeof profile.username !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(profile.username) ||
+      !validPort(profile.sshPort) ||
       typeof profile.projectRoot !== 'string' || !/^\/[A-Za-z0-9._/-]+$/.test(profile.projectRoot) ||
       typeof profile.backupDirectory !== 'string' || !/^\/[A-Za-z0-9._/-]+$/.test(profile.backupDirectory) ||
       typeof profile.stateFile !== 'string' || !/^\/[A-Za-z0-9._/-]+$/.test(profile.stateFile) ||
-      typeof profile.siteUrl !== 'string' || !/^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?\/?$/.test(profile.siteUrl) ||
+      !validPort(profile.publicPort) || !validPort(profile.backendPort) || !validPort(profile.frontendPort) ||
+      profile.backendPort === profile.frontendPort ||
+      typeof profile.keyPath !== 'string' || profile.keyPath.length > 1024 ||
+      (profile.keyPath !== '' && (!path.win32.isAbsolute(profile.keyPath) || /[\x00-\x1f]/.test(profile.keyPath))) ||
+      !validSiteUrl(profile.siteUrl) ||
       typeof profile.fingerprint !== 'string' ||
       typeof profile.hostKeyAlias !== 'string' || !/^[A-Za-z0-9.-]{1,253}$/.test(profile.hostKeyAlias)) {
     throw new Error('主機設定格式無效；設定未載入。');
   }
+  const projectParts = profile.projectRoot.split('/');
+  if (projectParts[1] !== 'home' || projectParts[2] !== profile.username ||
+      projectParts.slice(3).some((part) => !part || part === '.' || part === '..')) {
+    throw new Error('Pets 遠端專案路徑必須位於 SSH 使用者的 home 目錄內。');
+  }
+  const allowedOrigins = validateAllowedOrigins(profile.allowedOrigins);
   if (profile.fingerprint) normalizeFingerprint(profile.fingerprint);
-  return Object.freeze({ ...profile, fingerprint: profile.fingerprint || '' });
+  return Object.freeze({ ...profile, allowedOrigins, fingerprint: profile.fingerprint || '' });
+}
+
+function validateSettings(settings) {
+  if (!settings || !validPort(settings.managerPort)) {
+    throw new Error('本機管理中心連接埠無效；設定未載入。');
+  }
+  return Object.freeze({ managerPort: settings.managerPort });
 }
 
 class HostRegistry {
@@ -93,6 +163,7 @@ class HostRegistry {
     this.scanHostKey = options.scanHostKey;
     this.profiles = new Map(DEFAULTS.map((profile) => [profile.id, validateProfile(profile)]));
     this.removed = new Set();
+    this.settings = DEFAULT_SETTINGS;
     this.loadError = null;
     this.load();
   }
@@ -123,7 +194,22 @@ class HostRegistry {
       for (const id of removed) next.delete(id);
       const ids = new Set();
       for (const profile of saved) {
-        const valid = validateProfile(profile);
+        const defaults = DEFAULTS.find((item) => item.id === profile?.id);
+        if (!defaults) {
+          if (!Array.isArray(parsed) && !['mvp', 'pets', 'pets-2'].includes(profile?.id)) continue;
+          throw new Error('invalid profile id');
+        }
+        const valid = validateProfile({
+          ...defaults,
+          ...profile,
+          sshPort: profile.sshPort === undefined ? defaults.sshPort : profile.sshPort,
+          publicPort: profile.publicPort === undefined ? defaults.publicPort : profile.publicPort,
+          backendPort: profile.backendPort === undefined ? defaults.backendPort : profile.backendPort,
+          frontendPort: profile.frontendPort === undefined ? defaults.frontendPort : profile.frontendPort,
+          allowedOrigins: profile.allowedOrigins === undefined
+            ? [new URL(profile.siteUrl || defaults.siteUrl).origin] : profile.allowedOrigins,
+          keyPath: profile.keyPath === undefined ? '' : profile.keyPath,
+        });
         if (!next.has(valid.id) || ids.has(valid.id) || removed.includes(valid.id)) {
           if (!Array.isArray(parsed) && !['mvp', 'pets', 'pets-2'].includes(valid.id)) continue;
           throw new Error('invalid profile id');
@@ -133,6 +219,8 @@ class HostRegistry {
       }
       this.profiles = next;
       this.removed = new Set(removed);
+      this.settings = validateSettings(Array.isArray(parsed) || parsed.settings === undefined
+        ? DEFAULT_SETTINGS : parsed.settings);
     } catch {
       this.loadError = new Error('本機主機設定格式無效；為避免連錯主機，已停止載入設定。');
     }
@@ -140,10 +228,20 @@ class HostRegistry {
 
   list() {
     if (this.loadError) throw this.loadError;
-    return [...this.profiles.values()].map(({ id, name, host, username, siteUrl, fingerprint }) => ({
-      id, name, host, username, siteUrl, trusted: Boolean(fingerprint),
+    return [...this.profiles.values()].map(({
+      id, name, host, username, sshPort, projectRoot, backupDirectory, stateFile,
+      publicPort, backendPort, frontendPort, allowedOrigins, keyPath, siteUrl, fingerprint,
+    }) => ({
+      id, name, host, username, sshPort, projectRoot, backupDirectory, stateFile,
+      publicPort, backendPort, frontendPort, allowedOrigins: [...allowedOrigins], keyPath,
+      siteUrl, trusted: Boolean(fingerprint),
       fingerprint: fingerprint || null,
     }));
+  }
+
+  getSettings() {
+    if (this.loadError) throw this.loadError;
+    return this.settings;
   }
 
   listRemoved() {
@@ -161,7 +259,7 @@ class HostRegistry {
     return profile;
   }
 
-  async saveProfiles(profiles, removed = this.removed) {
+  async saveProfiles(profiles, removed = this.removed, settings = this.settings) {
     const directory = path.dirname(this.configPath);
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const temporaryConfig = `${this.configPath}.${process.pid}.${randomUUID()}.tmp`;
@@ -169,6 +267,7 @@ class HostRegistry {
       await fs.writeFile(temporaryConfig, `${JSON.stringify({
         profiles,
         removed: [...removed],
+        settings,
       }, null, 2)}\n`, {
         encoding: 'utf8', mode: 0o600, flag: 'wx',
       });
@@ -186,19 +285,41 @@ class HostRegistry {
 
   async update(id, input) {
     const profile = this.get(id);
-    if (!input || typeof input.name !== 'string' || !input.name.trim() || input.name.length > 80 ||
-        typeof input.host !== 'string' || !/^[A-Za-z0-9.-]{1,253}$/.test(input.host) ||
-        (input.username !== undefined && input.username !== profile.username) ||
-        typeof input.siteUrl !== 'string' ||
-        !/^https?:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?\/?$/.test(input.siteUrl)) {
-      throw new Error('主機設定格式無效；請檢查名稱、IP／網域及網站網址。Pets 部署帳號不可變更。');
+    if (!input || typeof input.name !== 'string' || typeof input.host !== 'string' ||
+        !validSiteUrl(input.siteUrl)) {
+      throw new Error('主機設定格式無效；請至少提供名稱、IP／網域及網站網址。');
     }
-    const changedHost = profile.host !== input.host;
+    const username = input.username === undefined ? profile.username : input.username;
+    const projectRoot = input.projectRoot === undefined
+      ? username === profile.username ? profile.projectRoot : `/home/${username}/pets`
+      : input.projectRoot;
+    const sshPort = input.sshPort === undefined ? profile.sshPort : input.sshPort;
+    const publicPort = input.publicPort === undefined ? profile.publicPort : input.publicPort;
+    const backendPort = input.backendPort === undefined ? profile.backendPort : input.backendPort;
+    const frontendPort = input.frontendPort === undefined ? profile.frontendPort : input.frontendPort;
+    const allowedOrigins = input.allowedOrigins === undefined ? profile.allowedOrigins : input.allowedOrigins;
+    const keyPath = input.keyPath === undefined ? profile.keyPath : input.keyPath;
+    const changedHost = profile.host !== input.host.trim() || profile.sshPort !== sshPort;
+    const usernameChanged = profile.username !== username;
+    const backupDirectory = usernameChanged && input.backupDirectory === undefined
+      ? `/home/${username}/pets-backups` : profile.backupDirectory;
+    const stateFile = usernameChanged && input.stateFile === undefined
+      ? `/home/${username}/pets-deploy-state/deployment.state` : profile.stateFile;
     const updated = validateProfile({
       ...profile,
       name: input.name.trim(),
-      host: input.host,
-      siteUrl: input.siteUrl,
+      host: input.host.trim(),
+      username: typeof username === 'string' ? username.trim() : username,
+      sshPort,
+      projectRoot: typeof projectRoot === 'string' ? projectRoot.trim() : projectRoot,
+      backupDirectory,
+      stateFile,
+      publicPort,
+      backendPort,
+      frontendPort,
+      allowedOrigins,
+      keyPath: typeof keyPath === 'string' ? keyPath.trim() : keyPath,
+      siteUrl: input.siteUrl.trim(),
       fingerprint: changedHost ? '' : profile.fingerprint,
     });
     const next = new Map(this.profiles);
@@ -206,10 +327,14 @@ class HostRegistry {
     await this.saveProfiles([...next.values()]);
     this.profiles = next;
     if (changedHost) await this.removeKnownHosts(id);
-    return {
-      id: updated.id, name: updated.name, host: updated.host, username: updated.username,
-      siteUrl: updated.siteUrl, trusted: Boolean(updated.fingerprint),
-    };
+    return this.list().find((item) => item.id === id);
+  }
+
+  async updateSettings(input) {
+    const settings = validateSettings(input);
+    await this.saveProfiles([...this.profiles.values()], this.removed, settings);
+    this.settings = settings;
+    return settings;
   }
 
   async removeKnownHosts(id) {
@@ -262,7 +387,7 @@ class HostRegistry {
     const profile = this.get(id);
     const expected = normalizeFingerprint(suppliedFingerprint);
     if (typeof this.scanHostKey !== 'function') throw new Error('目前環境不支援安全的 SSH 主機金鑰掃描。');
-    const output = await this.scanHostKey(profile.host);
+    const output = await this.scanHostKey(profile.host, profile.sshPort);
     const keys = String(output).split(/\r?\n/).map((line) => line.trim().split(/\s+/))
       .filter((parts) => parts.length >= 3 && parts[1] === 'ssh-ed25519');
     const matches = new Map();
@@ -340,6 +465,7 @@ class HostRegistry {
 module.exports = {
   DEFAULT_HOST,
   DEFAULTS,
+  DEFAULT_SETTINGS,
   HostRegistry,
   fingerprintOf,
   normalizeFingerprint,
